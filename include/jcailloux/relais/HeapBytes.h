@@ -5,6 +5,7 @@
 #include <array>
 #include <climits>
 #include <cstddef>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -55,8 +56,10 @@ namespace jcailloux::relais::detail {
 //     list pages): memoryUsage() - sizeof;
 //   - std::map, std::set (and multi): one node block per element;
 //   - std::unordered_map, std::unordered_set (and multi): one node block per
-//     element, plus the bucket array. The container keeps the array's address
-//     to itself: the array weighs the class of its request;
+//     element, plus the bucket array, read on its block. Only libstdc++'s hash
+//     table shows where the array is, and only when its hasher, key equality
+//     and allocator hold no state, as the standard ones do: any other does not
+//     compile. A type that holds one reports its room through memoryUsage();
 //   - std::unique_ptr<T> with its default deleter: the block `new T` made,
 //     sizeof(T) at the pointer, plus what T owns. A polymorphic T is refused:
 //     the object pointed to may be larger than T.
@@ -132,6 +135,27 @@ size_t nodesHeapBytes(const Container& c) {
         n += blockBytes(NodeBytes, nodeBlock(it)) + heapBytes(*it);
     }
     return n;
+}
+
+/// Whether heapBytes can read a hash container's bucket array on its block:
+/// libstdc++'s hash table keeps the array's address as its first member, at
+/// the container's start when the hasher, key equality and allocator are
+/// empty (its debug mode puts its own bookkeeping first).
+template<typename T>
+inline constexpr bool kBucketArrayAtHand =
+#if defined(__GLIBCXX__) && !defined(_GLIBCXX_DEBUG)
+    std::is_empty_v<typename T::hasher> && std::is_empty_v<typename T::key_equal>
+    && std::is_empty_v<typename T::allocator_type>;
+#else
+    false;
+#endif
+
+/// The block of a hash container's bucket array (kBucketArrayAtHand).
+template<typename Container>
+const void* bucketArray(const Container& c) {
+    const void* buckets;
+    std::memcpy(&buckets, &c, sizeof buckets);
+    return buckets;
 }
 
 /// A red-black tree node (std::_Rb_tree_node): its base holds the color, an
@@ -242,11 +266,16 @@ size_t heapBytes(const T& v) {
     } else if constexpr (is_ordered_node_container<U>) {
         return nodesHeapBytes<kTreeNodeBytes<typename U::value_type>>(v);
     } else if constexpr (is_hashed_node_container<U>) {
+        static_assert(kBucketArrayAtHand<U>,
+            "heapBytes: this hash container's bucket array is out of reach (a standard "
+            "library other than libstdc++, or a hasher, key equality or allocator that "
+            "holds state); hold it in a type whose memoryUsage() reports its room");
         constexpr size_t node = kHashNodeBytes<typename U::value_type,
             kCachesHash<typename U::key_type, typename U::hasher>>;
         // The buckets are an array of bucket_count() pointers; a container with
         // a single bucket keeps it inside itself and allocates no array.
-        size_t buckets = v.bucket_count() > 1 ? blockBytes(v.bucket_count() * sizeof(void*)) : 0;
+        size_t buckets = v.bucket_count() > 1
+            ? blockBytes(v.bucket_count() * sizeof(void*), bucketArray(v)) : 0;
         return buckets + nodesHeapBytes<node>(v);
     } else if constexpr (requires { { v.memoryUsage() } -> std::convertible_to<size_t>; }) {
         return v.memoryUsage() - sizeof(U);

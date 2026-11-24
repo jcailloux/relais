@@ -304,6 +304,9 @@ if(RELAIS_BUILD_TESTS)
     relais_add_compile_fail_test(compile_fail_heap_bytes_counted_twice
         tests/compile_fail/heap_bytes_counted_twice.cpp
         "heapBytes: this container's allocator counts its blocks already")
+    relais_add_compile_fail_test(compile_fail_heap_bytes_hash_state
+        tests/compile_fail/heap_bytes_hash_state.cpp
+        "heapBytes: this hash container's bucket array is out of reach")
     relais_add_compile_fail_test(compile_fail_weighed_function_lambda
         tests/compile_fail/weighed_function_lambda.cpp
         "heapBytes: no rule counts the heap this type owns")

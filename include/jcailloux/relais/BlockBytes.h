@@ -29,15 +29,15 @@ namespace jcailloux::relais::detail {
 // from the allocator in use, never assumed, so it holds for any allocator,
 // version or tuning:
 //   - a block whose pointer relais holds (a string's characters, a vector's
-//     array, a container node, an entry's pool block) is read on itself: its
-//     usable size, as the allocator reports it. An allocator may hand out more
-//     than the class of the request: glibc gives a free block 16 bytes larger
-//     whole when the rest would be too small to split, which depends on the
-//     allocator's history;
-//   - a block without its pointer at hand (a bucket array, or an entry's pool
-//     block weighed before the entry exists) weighs the class of its request.
-//     The classes up to kTableLimit are read once, on first use, into a table;
-//     beyond, such a block weighs its request;
+//     array, a container node or bucket array, an entry's pool block) is read
+//     on itself: its usable size, as the allocator reports it. An allocator
+//     may hand out more than the class of the request: glibc gives a free
+//     block 16 bytes larger whole when the rest would be too small to split,
+//     which depends on the allocator's history;
+//   - a block without its pointer at hand (an entry's pool block weighed
+//     before the entry exists, a key's node weighed from the key) weighs the
+//     class of its request. The classes up to kTableLimit are read once, on
+//     first use, into a table; beyond, such a block weighs its request;
 //   - the header in front of a block, which no allocator reports, is the one
 //     written rule (headerOf).
 // A block keeps its size for its whole life, and the table is frozen once
@@ -47,10 +47,11 @@ namespace jcailloux::relais::detail {
 // Where the platform cannot report a block's usable size, every block weighs
 // its request.
 
-/// How relais reads an allocator: allocate and release a block, and report a
-/// block's usable size (nullptr where the platform cannot).
+/// How relais reads an allocator: allocate, resize and release a block, and
+/// report a block's usable size (nullptr where the platform cannot).
 struct AllocatorProbe {
     void* (*allocate)(size_t);
+    void* (*resize)(void*, size_t);
     void (*release)(void*);
     size_t (*usable)(const void*);
 };
@@ -58,6 +59,7 @@ struct AllocatorProbe {
 /// The process's malloc.
 inline constexpr AllocatorProbe kMallocProbe{
     [](size_t n) { return std::malloc(n); },
+    [](void* p, size_t n) { return std::realloc(p, n); },
     [](void* p) { std::free(p); },
 #if defined(__APPLE__)
     [](const void* p) -> size_t { return malloc_size(p); },
@@ -84,8 +86,14 @@ public:
         return sizes;
     }
 
-    /// Reads the classes of `a` up to kTableLimit: about 16,000 blocks, none
-    /// over any mmap threshold, each released at once.
+    /// The block shrunk to each request: four times the largest request the
+    /// table holds, so that mimalloc, which keeps a block shrunk to half its
+    /// size or more, moves it; under glibc's lowest mmap threshold (128 KiB),
+    /// so taken from the heap.
+    static constexpr size_t kShrunkFrom = 64 * 1024;
+
+    /// Reads the classes of `a` up to kTableLimit: about 20,000 blocks, none
+    /// over glibc's default mmap threshold, each released at once.
     explicit BlockSizes(const AllocatorProbe& a) : usable_(a.usable) {
         if (usable_ == nullptr) {
             // Nothing to read: each request is its own weight.
@@ -97,8 +105,13 @@ public:
         }
 
         // The class of a request: the least usable size among a few blocks of
-        // it allocated together. A larger free block may serve one of them,
-        // never a smaller one.
+        // it allocated together and a large block shrunk to it. A free block
+        // larger than the class may serve each of the first: glibc serves a
+        // request from a free block of a larger class, whole, when none of
+        // its class is free and the rest would be too small to split. The
+        // shrunk block is cut to the class whatever the free blocks: glibc
+        // splits the rest off, jemalloc and mimalloc move it to a block of
+        // its class. No block of a request is ever smaller than its class.
         auto classOf = [&](size_t n) -> size_t {
             std::array<void*, 4> blocks{};
             size_t least = SIZE_MAX;
@@ -108,6 +121,11 @@ public:
             }
             for (void* p : blocks) {
                 if (p != nullptr) a.release(p);
+            }
+            if (void* large = a.allocate(kShrunkFrom)) {
+                void* shrunk = a.resize(large, n);
+                if (shrunk != nullptr) least = std::min(least, usable_(shrunk));
+                a.release(shrunk != nullptr ? shrunk : large);
             }
             return least == SIZE_MAX ? n : least;
         };

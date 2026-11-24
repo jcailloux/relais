@@ -88,7 +88,7 @@ using TestOrderEntity = ::entity::generated::TestOrderEntity;
 struct Assorted {
     std::map<std::string, int64_t> by_name;
     std::set<int32_t> ids;
-    std::unordered_map<std::string, int64_t> by_tag;  // its one bucket inside the object
+    std::unordered_map<std::string, int64_t> by_tag;
     std::vector<bool> flags;
     std::array<std::string, 2> names;
     std::variant<int64_t, std::string> either;
@@ -180,7 +180,6 @@ Assorted makeAssorted(int64_t i) {
     Assorted a;
     for (int64_t k = 0; k < i % 4; ++k) a.by_name.emplace(text(static_cast<size_t>(k * 12), i + k), k);
     for (int32_t k = 0; k < static_cast<int32_t>(i % 5); ++k) a.ids.insert(k);
-    a.by_tag.max_load_factor(1e9f);  // keeps its single bucket: no bucket array
     for (int64_t k = 0; k < i % 3; ++k) a.by_tag.emplace(text(static_cast<size_t>(k * 20), i), k);
     a.flags.assign(static_cast<size_t>(i % 200), true);
     a.names = {text(3, i), text(static_cast<size_t>(i % 60), i)};
