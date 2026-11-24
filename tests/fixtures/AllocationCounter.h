@@ -36,6 +36,23 @@ struct HeldBlock {
 /// While set, the blocks this thread allocates and still holds.
 inline constinit thread_local std::vector<HeldBlock>* tl_held_blocks = nullptr;
 
+/// While set, operator new asks malloc for twice what this thread asks it for.
+inline constinit thread_local bool tl_generous = false;
+
+/// For its lifetime, each block operator new gives the calling thread is twice
+/// the size it asks for: its room then differs from the class of its request,
+/// which only a read of the block sees.
+class GenerousNew {
+public:
+    GenerousNew() noexcept : previous_(tl_generous) { tl_generous = true; }
+    ~GenerousNew() { tl_generous = previous_; }
+    GenerousNew(const GenerousNew&) = delete;
+    GenerousNew& operator=(const GenerousNew&) = delete;
+
+private:
+    bool previous_;
+};
+
 /// Lists, for its lifetime, the blocks the calling thread allocates and still
 /// holds.
 class RecordHeldBlocks {
@@ -60,7 +77,8 @@ private:
 }  // namespace relais_test
 
 void* operator new(std::size_t size) {
-    void* p = std::malloc(size == 0 ? 1 : size);
+    std::size_t asked = size == 0 ? 1 : size;
+    void* p = std::malloc(relais_test::tl_generous ? 2 * asked : asked);
     if (p == nullptr) throw std::bad_alloc();
     auto& counted = relais_test::tl_allocations;
     ++counted.count;

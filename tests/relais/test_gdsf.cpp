@@ -1994,18 +1994,6 @@ void checkTable(const BlockSizes& sizes, Expected expected) {
     CHECK(mismatches == 0);
 }
 
-/// Gives each array twice what it asks for.
-template<typename T>
-struct GenerousAllocator {
-    using value_type = T;
-    GenerousAllocator() = default;
-    template<typename U>
-    GenerousAllocator(const GenerousAllocator<U>&) noexcept {}
-    T* allocate(size_t n) { return static_cast<T*>(std::malloc(2 * n * sizeof(T))); }
-    void deallocate(T* p, size_t) noexcept { std::free(p); }
-    bool operator==(const GenerousAllocator&) const = default;
-};
-
 thread_local std::string tl_logged;
 void captureLog(jcailloux::relais::log::Level, const char* msg, size_t len) {
     tl_logged.assign(msg, len);
@@ -2297,15 +2285,17 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
     }
 
     SECTION("[block-bytes] a string's or a vector's block is read on itself, not weighed by its request") {
-        // An allocator that gives each array twice what it asks for: only a
-        // read of the block sees the difference.
-        std::vector<char, GenerousAllocator<char>> v;
-        v.reserve(5'000);
+        // Blocks twice the size they ask for: only a read of the block sees
+        // the difference.
+        std::vector<char> v;
+        std::string str;
+        {
+            relais_test::GenerousNew generous;
+            v.reserve(5'000);
+            str.reserve(5'000);
+        }
         CHECK(heapBytes(v) == malloc_usable_size(v.data()) + heapBlockHeader());
         CHECK(heapBytes(v) > blockBytes(5'000));
-
-        std::basic_string<char, std::char_traits<char>, GenerousAllocator<char>> str;
-        str.reserve(5'000);
         CHECK(heapBytes(str) == malloc_usable_size(str.data()) + heapBlockHeader());
         CHECK(heapBytes(str) > blockBytes(5'001));
     }
@@ -2313,9 +2303,11 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
 #if defined(__GLIBCXX__)
     SECTION("[block-bytes] a bucket array is read on itself, not weighed by its request") {
         namespace hb = jcailloux::relais::detail::heap_bytes;
-        std::unordered_set<int64_t, std::hash<int64_t>, std::equal_to<int64_t>,
-                           GenerousAllocator<int64_t>> set;
-        set.reserve(500);                   // the bucket array alone
+        std::unordered_set<int64_t> set;
+        {
+            relais_test::GenerousNew generous;
+            set.reserve(500);               // the bucket array alone
+        }
         const void* array = hb::bucketArray(set);
         CHECK(heapBytes(set) == malloc_usable_size(const_cast<void*>(array)) + heapBlockHeader());
         CHECK(heapBytes(set) > blockBytes(set.bucket_count() * sizeof(void*)));

@@ -216,15 +216,20 @@ if(RELAIS_BUILD_TESTS)
     # -------------------------------------------------------------------------
     # Rejection tests: a declaration the library must refuse
     # -------------------------------------------------------------------------
-    #   relais_add_compile_fail_test(<name> <source> <regex>)
-    #     passes when compiling <source> prints <regex> (the static_assert text);
-    #     the target is built only by the test, never by the default build.
+    #   relais_add_compile_fail_test(<name> <source> <regex> [DEFINITIONS <def>...])
+    #     passes when compiling <source>, with <def>... defined, prints <regex>
+    #     (the static_assert text); the target is built only by the test, never
+    #     by the default build.
     #   relais_add_generator_reject_test(<name> <sources_dir> <regex>)
     #     passes when the entity generator prints <regex> for <sources_dir>.
     # -------------------------------------------------------------------------
     function(relais_add_compile_fail_test name source regex)
+        cmake_parse_arguments(ARG "" "" "DEFINITIONS" ${ARGN})
         add_library(${name} OBJECT EXCLUDE_FROM_ALL ${source})
         target_link_libraries(${name} PRIVATE jcailloux::relais)
+        if(ARG_DEFINITIONS)
+            target_compile_definitions(${name} PRIVATE ${ARG_DEFINITIONS})
+        endif()
         add_test(NAME ${name}
                  COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${name})
         set_tests_properties(${name} PROPERTIES
@@ -307,6 +312,20 @@ if(RELAIS_BUILD_TESTS)
     relais_add_compile_fail_test(compile_fail_heap_bytes_hash_state
         tests/compile_fail/heap_bytes_hash_state.cpp
         "heapBytes: this hash container's bucket array is out of reach")
+    foreach(held PMR_STRING PMR_VECTOR PMR_TREE PMR_HASH)
+        string(TOLOWER ${held} held_name)
+        relais_add_compile_fail_test(compile_fail_heap_bytes_${held_name}
+            tests/compile_fail/heap_bytes_foreign_allocator.cpp
+            "heapBytes: this container's allocator is not std::allocator"
+            DEFINITIONS ${held})
+    endforeach()
+    foreach(held TREE_NODES HASH_NODES BIT_WORDS)
+        string(TOLOWER ${held} held_name)
+        relais_add_compile_fail_test(compile_fail_heap_bytes_debug_${held_name}
+            tests/compile_fail/heap_bytes_debug_mode.cpp
+            "heapBytes: libstdc\\+\\+'s debug mode \\(_GLIBCXX_DEBUG\\) hides where"
+            DEFINITIONS ${held})
+    endforeach()
     relais_add_compile_fail_test(compile_fail_weighed_function_lambda
         tests/compile_fail/weighed_function_lambda.cpp
         "heapBytes: no rule counts the heap this type owns")

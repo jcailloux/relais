@@ -124,11 +124,15 @@
   `Entity::memoryUsage()` reports, left out `json_field` members and the
   strings of a `text[]`, so a heavy entity was kept before lighter ones. Every
   member now counts, at the room its blocks take. A member whose room relais
-  cannot read no longer compiles: a type it has no rule for (`std::list`,
-  `std::deque`…), or a `std::unordered_map` or `std::unordered_set` under a
-  standard library other than libstdc++, or with a hasher, key equality or
-  allocator that holds state. Hold it in a type whose `memoryUsage()` reports
-  its size and the room of its heap.
+  cannot read no longer compiles; hold it in a type whose `memoryUsage()`
+  reports its size and the room of its heap. Such a member is:
+  - a type relais has no rule for (`std::list`, `std::deque`…);
+  - a container whose allocator is not `std::allocator` (`std::pmr`, a pool);
+  - under libstdc++'s debug mode (`_GLIBCXX_DEBUG`), a `std::map`, `std::set`,
+    `std::unordered_map` or `std::unordered_set` (and multi), or a
+    `std::vector<bool>`;
+  - a `std::unordered_map` or `std::unordered_set` under a standard library
+    other than libstdc++, or with a hasher or key equality that holds state.
 - **`purge()` could race with a concurrent sweep**, and a list page then served
   a stale result until its `l1_ttl`. It now waits for the sweep in progress.
 - **A list page, or an entity's copy after an uncertain write, could be served

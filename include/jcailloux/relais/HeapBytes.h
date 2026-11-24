@@ -57,12 +57,17 @@ namespace jcailloux::relais::detail {
 //   - std::map, std::set (and multi): one node block per element;
 //   - std::unordered_map, std::unordered_set (and multi): one node block per
 //     element, plus the bucket array, read on its block. Only libstdc++'s hash
-//     table shows where the array is, and only when its hasher, key equality
-//     and allocator hold no state, as the standard ones do: any other does not
+//     table shows where the array is, and only when its hasher and key
+//     equality hold no state, as the standard ones do: any other does not
 //     compile. A type that holds one reports its room through memoryUsage();
 //   - std::unique_ptr<T> with its default deleter: the block `new T` made,
 //     sizeof(T) at the pointer, plus what T owns. A polymorphic T is refused:
 //     the object pointed to may be larger than T.
+// A container's blocks are read from malloc, which made them through
+// std::allocator and operator new: a container with any other allocator
+// (std::pmr, a pool) does not compile, as its blocks may not come from malloc.
+// Nor does a container whose blocks libstdc++'s debug mode (_GLIBCXX_DEBUG)
+// hides: a node container, or a std::vector<bool>.
 // Any other type does not compile: a member is never silently counted as 0,
 // nor a container whose allocator already counts its blocks counted twice.
 
@@ -88,6 +93,33 @@ template<typename T>
 inline constexpr bool is_hashed_node_container =
     is_spec<T, std::unordered_map> || is_spec<T, std::unordered_multimap>
     || is_spec<T, std::unordered_set> || is_spec<T, std::unordered_multiset>;
+
+template<typename T> inline constexpr bool is_bit_vector = false;
+template<typename Alloc> inline constexpr bool is_bit_vector<std::vector<bool, Alloc>> = true;
+
+/// The containers heapBytes has a rule for: their allocator makes their blocks.
+template<typename T>
+inline constexpr bool is_allocating_container =
+    is_spec<T, std::basic_string> || is_spec<T, std::vector>
+    || is_ordered_node_container<T> || is_hashed_node_container<T>;
+
+/// A container whose blocks come from malloc, which reports their room:
+/// std::allocator takes them from operator new, which takes them from malloc.
+/// Another allocator may hand out blocks malloc never made (std::pmr's
+/// buffers, a pool's slices), whose room malloc cannot report.
+template<typename T>
+concept takes_from_malloc = is_spec<typename T::allocator_type, std::allocator>;
+
+/// The containers whose blocks libstdc++'s debug mode (_GLIBCXX_DEBUG) hides:
+/// its iterators wrap the ones that hold a node's or a word's address, and its
+/// hash table puts its own bookkeeping where the bucket array's address was.
+template<typename T>
+inline constexpr bool hidden_by_debug_mode =
+#if defined(_GLIBCXX_DEBUG)
+    is_ordered_node_container<T> || is_hashed_node_container<T> || is_bit_vector<T>;
+#else
+    false;
+#endif
 
 template<typename T>
 inline constexpr bool owns_nothing = std::is_trivially_destructible_v<T>;
@@ -140,7 +172,8 @@ size_t nodesHeapBytes(const Container& c) {
 /// Whether heapBytes can read a hash container's bucket array on its block:
 /// libstdc++'s hash table keeps the array's address as its first member, at
 /// the container's start when the hasher, key equality and allocator are
-/// empty (its debug mode puts its own bookkeeping first).
+/// empty, as std::allocator is (its debug mode puts its own bookkeeping
+/// first).
 template<typename T>
 inline constexpr bool kBucketArrayAtHand =
 #if defined(__GLIBCXX__) && !defined(_GLIBCXX_DEBUG)
@@ -226,6 +259,17 @@ size_t heapBytes(const T& v) {
         static_assert(unsupported<U>,
             "heapBytes: this container's allocator counts its blocks already");
         return 0;
+    } else if constexpr (is_allocating_container<U> && !takes_from_malloc<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: this container's allocator is not std::allocator, so malloc may "
+            "not have made its blocks and cannot report their room; hold it in a type "
+            "whose memoryUsage() reports its room");
+        return 0;
+    } else if constexpr (hidden_by_debug_mode<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: libstdc++'s debug mode (_GLIBCXX_DEBUG) hides where this "
+            "container's blocks are; build without it");
+        return 0;
     } else if constexpr (is_spec<U, std::basic_string>) {
         // The characters are on the heap when they are not inside the object;
         // the block holds capacity() characters and the terminating null.
@@ -268,8 +312,8 @@ size_t heapBytes(const T& v) {
     } else if constexpr (is_hashed_node_container<U>) {
         static_assert(kBucketArrayAtHand<U>,
             "heapBytes: this hash container's bucket array is out of reach (a standard "
-            "library other than libstdc++, or a hasher, key equality or allocator that "
-            "holds state); hold it in a type whose memoryUsage() reports its room");
+            "library other than libstdc++, or a hasher or key equality that holds "
+            "state); hold it in a type whose memoryUsage() reports its room");
         constexpr size_t node = kHashNodeBytes<typename U::value_type,
             kCachesHash<typename U::key_type, typename U::hasher>>;
         // The buckets are an array of bucket_count() pointers; a container with
