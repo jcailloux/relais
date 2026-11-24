@@ -276,8 +276,8 @@ void evictSome(const Keys& k) {
     }
 }
 
-/// Sweeps every chunk of every tier: entries evicted by score become ghosts,
-/// ghosts decay, a few are dropped.
+/// Sweeps every chunk of a tier: entries evicted by score become ghosts,
+/// ghosts decay once a period of activity has passed (see agePeriod).
 template<typename Tier>
 void sweepTier(int64_t round) {
     constexpr long kChunks = 4;
@@ -288,7 +288,21 @@ void sweepTier(int64_t round) {
     }
 }
 
+/// A period of activity for every chunk of every tier: their next sweeps
+/// decay each ghost once (see GDSFPolicy::kAgingTicks), and rewrite its bucket.
+void agePeriod() {
+    TestInternals::startTierAgingNow(tier<ItemTier>());
+    TestInternals::startTierAgingNow(tier<OrderTier>());
+    TestInternals::startTierAgingNow(tier<PairTier>());
+    TestInternals::startTierAgingNow(tier<PageTier>());
+    TestInternals::startTierAgingNow(tier<AssortedTier>());
+    TestInternals::advanceActivity(1);
+}
+
+/// A period of activity, then a sweep of every chunk of every tier: entries
+/// evicted by score become ghosts, ghosts decay, a few are dropped.
 void sweepAll(int64_t round) {
+    agePeriod();
     sweepTier<ItemTier>(round);
     sweepTier<OrderTier>(round);
     sweepTier<PairTier>(round);
@@ -966,10 +980,11 @@ TEST_CASE("Ledger - the buckets a sweep's ghost pass rewrites are in transit unt
     const L1Ledger::Reading before = L1Ledger::read();
     const long ghosts = tier<PageTier>().map().totalEntries();
 
-    // A reader holds the epoch; a sweep under no pressure decays the ghosts
-    // and evicts nothing.
+    // A reader holds the epoch; a sweep under no pressure, a period of
+    // activity on, decays the ghosts and evicts nothing.
     std::optional<epoch::EpochGuard> reader{epoch::EpochGuard::acquire()};
     TestInternals::setThreshold(0.0f);
+    agePeriod();
     {
         Recording recording;
         constexpr long kChunks = 4;

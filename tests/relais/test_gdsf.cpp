@@ -6,17 +6,20 @@
  *
  * Covers:
  *   1. Access count tracking   — find() bumps access_count by kCountScale
- *   2. Decay in cleanup        — a sweep pass applies decay_rate to access_count
+ *   2. Aging with the activity — decay_rate per period of activity, however
+ *                                 the sweeps split it; none without activity
  *   3. Eviction decisions      — histogram-based threshold eviction
  *   4. Avg construction time   — EMA convergence
  *   5. Optional TTL            — TTL-based vs score-only eviction
  *   9. Repo auto-registration  — enrollment via std::call_once
  *  10. ScoreHistogram          — record, thresholdForBytes, mergeEMA
+ * 10b. Decay over periods      — periods at once leave what a sweep per period
+ *                                 would
  *  12. Access count persistence — mergeFrom on upsert with kUpdatePenalty
  *  14. Ghost admission control — ghost/promotion/counter bumps
  * 14b. One admission for every fill — find(), findMany() and a list page
  *                                 take the same decision on the same state
- *  16. Ghost decay and suppression — decay, removal
+ *  16. Ghost decay and suppression — decay with the activity, removal
  * 16b. size() live count excludes ghosts
  *  17. Eviction selectivity    — hot/cold, score formula
  *  19. Cross-repo sweep coordination
@@ -37,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -122,6 +126,9 @@ using GDSFRegRepo3     = Repo<TestItemEntity, "gdsf:reg:3",      gt::ManualClean
 // Eviction selectivity test repos
 using GDSFPressureRepo  = Repo<TestItemEntity, "gdsf:pressure",   gt::ManualCleanup>;
 
+// Aging test repo, first read by its test (its tier is built there)
+using GDSFFreshRepo     = Repo<TestItemEntity, "gdsf:aging:fresh", gt::ManualCleanup>;
+
 // Ghost admission control test repos
 using GDSFGhostRepo   = Repo<TestItemEntity, "gdsf:ghost",   gt::ManualCleanup>;
 using GDSFGhostRepo2  = Repo<TestItemEntity, "gdsf:ghost2",  gt::ManualCleanup>;
@@ -145,6 +152,9 @@ void resetRepos() {
     (TestInternals::clearEntityCachePools<Repos>(), ...);
     (TestInternals::resetRepoGDSFState<Repos>(), ...);
     TestInternals::resetGDSF();
+    // The periods of activity start now: the next sweep ages nothing the
+    // activity of earlier tests left due (see 2.).
+    (TestInternals::startAgingNow<Repos>(), ...);
 }
 
 /// Stops RuntimeThread's 100 ms read of the held bytes for its scope.
@@ -233,65 +243,148 @@ TEST_CASE("GDSF - access count tracking",
 
 // #############################################################################
 //
-//  2. GDSF - decay in cleanup
+//  2. GDSF - aging with the activity
 //
 // #############################################################################
 
-TEST_CASE("GDSF - decay in cleanup",
+// A sweep ages the counts of its chunk for the periods of activity since the
+// chunk's last sweep (GDSFPolicy::kAgingTicks ticks each, decay_rate per
+// period): the same activity ages them the same, however many sweeps run
+// meanwhile. Each sweep below is a pass of the repository over every chunk
+// (sweepAll). Each section first starts the periods of the repository's
+// chunks at the current activity: the sweeps then come a known number of
+// ticks into their periods.
+
+namespace {
+
+constexpr uint32_t kOneAccess = GDSFScoreData::kCountScale;
+constexpr uint64_t kPeriod = GDSFPolicy::kAgingTicks;
+
+template<typename Repo>
+uint32_t countOf(int64_t id) {
+    auto meta = TestInternals::getEntityGDSFMetadata<Repo>(id);
+    REQUIRE(meta.has_value());
+    return meta->access_count;
+}
+
+/// `count` aged by one period, as a sweep a period after the last leaves it.
+uint32_t agedOnce(uint32_t count) {
+    return static_cast<uint32_t>(static_cast<float>(count) * GDSFPolicy::instance().decayRate());
+}
+
+/// Stores an item in Repo's L1 and reads it again, `accesses` reads in all.
+template<typename Repo>
+int64_t storedWithAccesses(const std::string& name, int accesses) {
+    auto id = insertTestItem(name, 10);
+    for (int i = 0; i < accesses; ++i) sync(Repo::find(id));
+    REQUIRE(countOf<Repo>(id) == static_cast<uint32_t>(accesses) * kOneAccess);
+    return id;
+}
+
+}  // namespace
+
+TEST_CASE("GDSF - aging with the activity",
           "[integration][db][gdsf][decay]")
 {
     TransactionGuard tx;
-    resetRepos<GDSFItemRepo>();
+    resetRepos<GDSFItemRepo, GDSFItemRepo2>();
 
-    SECTION("[decay] a sweep pass applies decay_rate to access_count") {
-        auto id = insertTestItem("decay_item", 10);
+    SECTION("[decay] a period of activity ages a count by decay_rate, once") {
+        TestInternals::startAgingNow<GDSFItemRepo>();
+        auto id = storedWithAccesses<GDSFItemRepo>("decay_item", 11);
 
-        // Populate + 10 cache hits
-        sync(GDSFItemRepo::find(id));
-        for (int i = 0; i < 10; ++i) sync(GDSFItemRepo::find(id));
-
-        auto meta0 = TestInternals::getEntityGDSFMetadata<GDSFItemRepo>(id);
-        uint32_t count_before = meta0->access_count;
-        REQUIRE(count_before == 11 * GDSFScoreData::kCountScale);
-
-        // The pass applies inline decay: access_count *= decay_rate
+        TestInternals::advanceActivity(1);
         sweepAllAndWait<GDSFItemRepo>();
+        CHECK(countOf<GDSFItemRepo>(id) == agedOnce(11 * kOneAccess));
 
-        auto meta1 = TestInternals::getEntityGDSFMetadata<GDSFItemRepo>(id);
-        REQUIRE(meta1.has_value());  // should survive (threshold = 0 on first sweep)
-
-        uint32_t expected = static_cast<uint32_t>(
-            static_cast<float>(count_before) * GDSFPolicy::instance().decayRate());
-        REQUIRE(meta1->access_count == expected);
+        // The period is spent: the next pass ages nothing.
+        sweepAllAndWait<GDSFItemRepo>();
+        CHECK(countOf<GDSFItemRepo>(id) == agedOnce(11 * kOneAccess));
     }
 
-    SECTION("[decay] multiple sweep passes compound decay") {
-        auto id = insertTestItem("multi_decay", 10);
+    SECTION("[decay] sweeps without activity age nothing") {
+        auto& policy = GDSFPolicy::instance();
+        TestInternals::startAgingNow<GDSFItemRepo>();
+        auto id = storedWithAccesses<GDSFItemRepo>("idle_item", 11);
 
-        sync(GDSFItemRepo::find(id));
-        for (int i = 0; i < 99; ++i) sync(GDSFItemRepo::find(id));
+        for (int i = 0; i < 20; ++i) sweepAllAndWait<GDSFItemRepo>();
+        for (long i = 0; i < 2 * policy.chunkCount(); ++i) policy.sweepNow();
+        CHECK(countOf<GDSFItemRepo>(id) == 11 * kOneAccess);
+    }
 
-        auto meta0 = TestInternals::getEntityGDSFMetadata<GDSFItemRepo>(id);
-        uint32_t count0 = meta0->access_count;
-        REQUIRE(count0 == 100 * GDSFScoreData::kCountScale);
+    SECTION("[decay] the same activity ages a count the same, however the sweeps split it") {
+        TestInternals::startAgingNow<GDSFItemRepo>();
+        TestInternals::startAgingNow<GDSFItemRepo2>();
+        auto id1 = storedWithAccesses<GDSFItemRepo>("split_1", 100);
+        auto id2 = storedWithAccesses<GDSFItemRepo2>("split_2", 100);
 
-        float dr = GDSFPolicy::instance().decayRate();
-
-        // Apply 3 cleanup cycles
-        for (int i = 0; i < 3; ++i) {
+        // A period in eight steps, a pass of the first repository after each;
+        // the second passes once, at the end.
+        for (int i = 0; i < 8; ++i) {
+            TestInternals::advanceTicks(kPeriod / 8);
             sweepAllAndWait<GDSFItemRepo>();
         }
+        sweepAllAndWait<GDSFItemRepo2>();
+        const uint32_t once = agedOnce(100 * kOneAccess);
+        CHECK(countOf<GDSFItemRepo>(id1) == once);
+        CHECK(countOf<GDSFItemRepo2>(id2) == once);
 
-        auto meta3 = TestInternals::getEntityGDSFMetadata<GDSFItemRepo>(id);
-        REQUIRE(meta3.has_value());
-
-        // After 3 decays: count0 * dr^3 (truncated each step via uint32_t cast)
-        uint32_t expected = count0;
+        // Three periods: a pass of the first after each, one of the second.
         for (int i = 0; i < 3; ++i) {
-            expected = static_cast<uint32_t>(static_cast<float>(expected) * dr);
+            TestInternals::advanceActivity(1);
+            sweepAllAndWait<GDSFItemRepo>();
         }
-        REQUIRE(meta3->access_count == expected);
+        sweepAllAndWait<GDSFItemRepo2>();
+        const float dr = GDSFPolicy::instance().decayRate();
+        const uint32_t per_period = agedOnce(agedOnce(agedOnce(once)));
+        const auto at_once = static_cast<uint32_t>(static_cast<float>(once) * (dr * dr * dr));
+        CHECK(countOf<GDSFItemRepo>(id1) == per_period);
+        CHECK(countOf<GDSFItemRepo2>(id2) == at_once);
+        // Truncated once rather than three times: a unit or two apart.
+        CHECK(at_once >= per_period);
+        CHECK(at_once - per_period < 3);
     }
+
+    SECTION("[decay] a sweep early or late by less than half a period ages a period") {
+        TestInternals::startAgingNow<GDSFItemRepo>();
+        auto id = storedWithAccesses<GDSFItemRepo>("jitter_item", 11);
+
+        uint32_t expected = 11 * kOneAccess;
+        for (uint64_t ticks : {kPeriod - 512, kPeriod + 1024, kPeriod - 1024}) {
+            TestInternals::advanceTicks(ticks);
+            sweepAllAndWait<GDSFItemRepo>();
+            expected = agedOnce(expected);
+            CHECK(countOf<GDSFItemRepo>(id) == expected);
+        }
+    }
+}
+
+// A tier's chunks count their periods from their first sweep, which ages
+// them for the periods since the tier was built: the sweeps of a steady
+// cadence then come a period apart from the start of their periods, not half
+// a period off it, where coming early and late would age none and two in
+// turn. GDSFFreshRepo is first read here.
+TEST_CASE("GDSF - a chunk's periods start at its first sweep",
+          "[integration][db][gdsf][decay]")
+{
+    TransactionGuard tx;
+    // Built by its first read, whose store ticks once.
+    auto id = storedWithAccesses<GDSFFreshRepo>("fresh_item", 11);
+
+    // The first pass, half a period after the tier was built: one period.
+    TestInternals::advanceTicks(kPeriod / 2 - 1);
+    sweepAllAndWait<GDSFFreshRepo>();
+    uint32_t expected = agedOnce(11 * kOneAccess);
+    CHECK(countOf<GDSFFreshRepo>(id) == expected);
+
+    // Then a pass a period after the last, early and late in turn.
+    for (uint64_t ticks : {kPeriod - 256, kPeriod + 256, kPeriod - 256, kPeriod + 256}) {
+        TestInternals::advanceTicks(ticks);
+        sweepAllAndWait<GDSFFreshRepo>();
+        expected = agedOnce(expected);
+        CHECK(countOf<GDSFFreshRepo>(id) == expected);
+    }
+    resetRepos<GDSFFreshRepo>();
 }
 
 
@@ -572,6 +665,81 @@ TEST_CASE("GDSF - ScoreHistogram",
 
 // #############################################################################
 //
+//  10b. GDSF - decay over periods
+//
+// #############################################################################
+
+// A sweep applies the periods of activity since its chunk's last sweep at
+// once (see 2.). It leaves what a sweep after each period would: exactly for
+// the counts a period takes one unit from, and for a single period; above,
+// truncated once rather than per period, by less than 1 / (1 − rate) units
+// more. A count that falls among those within the periods loses a unit per
+// period left: it reaches 0 less than 1 / (1 − rate) periods after it would.
+TEST_CASE("GDSF - periods applied at once leave what a sweep per period would",
+          "[gdsf][decay]")
+{
+    using Decay = jcailloux::relais::cache::detail::Decay;
+    constexpr uint32_t kCounts = 4096;
+    constexpr uint64_t kPeriods = 200;  // beyond the 64 tabulated; 4095 leaves after 123 at 0.95
+    constexpr uint64_t kNotYet = UINT64_MAX;
+
+    for (float rate : {0.95f, 0.9f, 0.5f}) {
+        INFO("rate " << rate);
+        const uint32_t linear_below = Decay::linearBelow(rate);
+        for (uint32_t c = 1; c < linear_below; ++c) {
+            REQUIRE(static_cast<uint32_t>(static_cast<float>(c) * rate) == c - 1);
+        }
+        REQUIRE(static_cast<uint32_t>(static_cast<float>(linear_below) * rate) != linear_below - 1);
+        const auto bound = static_cast<uint32_t>(std::ceil(1.0 / (1.0 - rate)));
+
+        std::vector<uint32_t> per_period(kCounts);  // a sweep after each period
+        for (uint32_t c = 0; c < kCounts; ++c) per_period[c] = c;
+        // The periods after which each count is 0: a sweep after each, or one.
+        std::vector<uint64_t> gone_per_period(kCounts, kNotYet), gone_at_once(kCounts, kNotYet);
+        size_t wrong = 0;
+        std::string first_wrong;
+        for (uint64_t k = 0; k <= kPeriods; ++k) {
+            const Decay decay = Decay::over(k, rate, linear_below);
+            for (uint32_t c = 0; c < kCounts; ++c) {
+                const uint32_t at_once = decay.apply(c);
+                const uint32_t expected = per_period[c];
+                // Rounded floats aside, never below.
+                const bool ok = (c < linear_below || k <= 1)
+                    ? at_once == expected
+                    : at_once + 1 >= expected && at_once < expected + bound;
+                if (!ok && wrong++ == 0) {
+                    first_wrong = "count " + std::to_string(c) + ", " + std::to_string(k)
+                                + " periods: " + std::to_string(at_once) + " at once, "
+                                + std::to_string(expected) + " a period at a time";
+                }
+                if (expected == 0 && gone_per_period[c] == kNotYet) gone_per_period[c] = k;
+                if (at_once == 0 && gone_at_once[c] == kNotYet) gone_at_once[c] = k;
+                per_period[c] = static_cast<uint32_t>(static_cast<float>(expected) * rate);
+            }
+        }
+        INFO(first_wrong);
+        CHECK(wrong == 0);
+
+        size_t late = 0;
+        std::string first_late;
+        for (uint32_t c = 0; c < kCounts; ++c) {
+            REQUIRE(gone_per_period[c] + bound <= kPeriods);
+            if (gone_at_once[c] < gone_per_period[c] + bound) continue;
+            if (late++ == 0) {
+                first_late = "count " + std::to_string(c) + ": 0 after " + std::to_string(gone_per_period[c])
+                           + " periods a period at a time, not yet after "
+                           + std::to_string(gone_per_period[c] + bound - 1) + " at once";
+            }
+        }
+        INFO(first_late);
+        CHECK(late == 0);
+    }
+    CHECK(Decay::linearBelow(0.95f) == 21);
+}
+
+
+// #############################################################################
+//
 //  12. GDSF - access count persistence on upsert (mergeFrom)
 //
 // #############################################################################
@@ -785,7 +953,7 @@ TEST_CASE("GDSF - every fill from the database passes the same admission",
     };
     // The ticks each path counted over `read`: find, findMany (two rows), page.
     auto ticksOf = [&](auto&& read) {
-        const uint32_t before = TestInternals::sweepTicks();
+        const uint64_t before = TestInternals::sweepTicks();
         read();
         return TestInternals::sweepTicks() - before;
     };
@@ -841,16 +1009,16 @@ TEST_CASE("GDSF - every fill from the database passes the same admission",
     SECTION("[admission] every path ticks the sweep the same way") {
         // A newcomer ghosted: one tick per key.
         TestInternals::setThreshold(std::numeric_limits<float>::max());
-        CHECK(readTicks() == std::array<uint32_t, 3>{1, 2, 1});
+        CHECK(readTicks() == std::array<uint64_t, 3>{1, 2, 1});
         // A ghost read again without qualifying: no tick.
-        CHECK(readTicks() == std::array<uint32_t, 3>{0, 0, 0});
+        CHECK(readTicks() == std::array<uint64_t, 3>{0, 0, 0});
         // A ghost that qualifies but finds no room: one tick per key (demand).
         TestInternals::setThreshold(0.0f);
         policy.configure({.max_memory = 1});
-        CHECK(readTicks() == std::array<uint32_t, 3>{1, 2, 1});
+        CHECK(readTicks() == std::array<uint64_t, 3>{1, 2, 1});
         // Stored: one tick per key.
         policy.configure({.max_memory = kTestMaxMemory});
-        CHECK(readTicks() == std::array<uint32_t, 3>{1, 2, 1});
+        CHECK(readTicks() == std::array<uint64_t, 3>{1, 2, 1});
         CHECK(held() == allHeld(HeldSlot::entry, 4 * kOne));
     }
 
@@ -876,7 +1044,10 @@ TEST_CASE("GDSF - ghost decay and suppression",
     TestInternals::seedAvgConstructionTime<GDSFGhostRepo>(10.0f);
     TestInternals::setThreshold(100.0f);
 
-    SECTION("[ghost-decay] sweep decays ghost counter") {
+    // Each sweep below is a pass of the repository over every chunk, the
+    // periods started at the current activity first (see 2.).
+    SECTION("[ghost-decay] a period of activity decays a ghost's count") {
+        TestInternals::startAgingNow<GDSFGhostRepo>();
         auto id = insertTestItem("ghost_decay_test", 10);
         sync(GDSFGhostRepo::find(id));
 
@@ -884,7 +1055,7 @@ TEST_CASE("GDSF - ghost decay and suppression",
         REQUIRE(before.has_value());
         REQUIRE(before->access_count == GDSFScoreData::kCountScale);
 
-        // The pass applies ghostCleanupPredicate, which decays
+        TestInternals::advanceActivity(1);
         sweepAllAndWait<GDSFGhostRepo>();
 
         auto after = TestInternals::getGhostData<GDSFGhostRepo>(id);
@@ -894,33 +1065,49 @@ TEST_CASE("GDSF - ghost decay and suppression",
         REQUIRE(after->access_count == expected);
     }
 
-    SECTION("[ghost-decay] ghost removed when counter decays to 0") {
+    SECTION("[ghost-decay] sweeps without activity leave a ghost as it is") {
+        TestInternals::startAgingNow<GDSFGhostRepo>();
+        auto id = insertTestItem("ghost_idle", 10);
+        sync(GDSFGhostRepo::find(id));
+
+        for (int i = 0; i < 2 * static_cast<int>(GDSFScoreData::kCountScale); ++i) {
+            sweepAllAndWait<GDSFGhostRepo>();
+        }
+        auto after = TestInternals::getGhostData<GDSFGhostRepo>(id);
+        REQUIRE(after.has_value());
+        CHECK(after->access_count == GDSFScoreData::kCountScale);
+    }
+
+    SECTION("[ghost-decay] a ghost of one access leaves after 16 periods, a sweep after each") {
+        TestInternals::startAgingNow<GDSFGhostRepo>();
         auto id = insertTestItem("ghost_decay_zero", 10);
         sync(GDSFGhostRepo::find(id));
 
-        // Decay until counter reaches 0 (~16 iterations for kCountScale=16, dr=0.95)
-        int iterations = 0;
-        while (TestInternals::isGhostEntry<GDSFGhostRepo>(id)) {
+        // A period takes a unit from a count this low.
+        int periods = 0;
+        while (TestInternals::isGhostEntry<GDSFGhostRepo>(id) && periods < 100) {
+            TestInternals::advanceActivity(1);
             sweepAllAndWait<GDSFGhostRepo>();
-            ++iterations;
-            if (iterations > 100) break;  // safety
+            ++periods;
         }
-
         REQUIRE_FALSE(TestInternals::isGhostEntry<GDSFGhostRepo>(id));
-        REQUIRE(iterations <= 20);  // 16 × 0.95^N → 0 in ~16 steps
+        CHECK(periods == static_cast<int>(GDSFScoreData::kCountScale));
     }
 
-    SECTION("[ghost-decay] ghost removed after full decay via sweep passes") {
-        auto id = insertTestItem("ghost_decay_purge", 10);
+    SECTION("[ghost-decay] a ghost of one access leaves after 16 periods, in one sweep") {
+        TestInternals::startAgingNow<GDSFGhostRepo>();
+        auto id = insertTestItem("ghost_decay_once", 10);
         sync(GDSFGhostRepo::find(id));
-        REQUIRE(TestInternals::isGhostEntry<GDSFGhostRepo>(id));
 
-        // Decay to 0 via sweep passes
-        while (TestInternals::isGhostEntry<GDSFGhostRepo>(id)) {
-            sweepAllAndWait<GDSFGhostRepo>();
-        }
+        TestInternals::advanceActivity(GDSFScoreData::kCountScale - 1);
+        sweepAllAndWait<GDSFGhostRepo>();
+        auto left = TestInternals::getGhostData<GDSFGhostRepo>(id);
+        REQUIRE(left.has_value());
+        CHECK(left->access_count == 1);
 
-        REQUIRE_FALSE(TestInternals::isGhostEntry<GDSFGhostRepo>(id));
+        TestInternals::advanceActivity(1);
+        sweepAllAndWait<GDSFGhostRepo>();
+        CHECK_FALSE(TestInternals::isGhostEntry<GDSFGhostRepo>(id));
     }
 
     // Cleanup
@@ -1120,6 +1307,10 @@ TEST_CASE("GDSF - cross-repo sweep coordination",
     resetRepos<GDSFCoordRepo1, GDSFCoordRepo2>();
 
     SECTION("[coordination] global sweep decays counters in all enrolled repos") {
+        // The periods of every chunk start at the current activity (see 2.).
+        TestInternals::startAgingNow<GDSFCoordRepo1>();
+        TestInternals::startAgingNow<GDSFCoordRepo2>();
+
         // Insert 3 entries in each repo
         std::vector<int64_t> ids1, ids2;
         for (int i = 0; i < 3; ++i) {
@@ -1142,34 +1333,18 @@ TEST_CASE("GDSF - cross-repo sweep coordination",
         }
 
         // Verify initial counts = 11 × kCountScale
-        for (auto id : ids1) {
-            auto meta = TestInternals::getEntityGDSFMetadata<GDSFCoordRepo1>(id);
-            REQUIRE(meta.has_value());
-            REQUIRE(meta->access_count == 11 * GDSFScoreData::kCountScale);
-        }
-        for (auto id : ids2) {
-            auto meta = TestInternals::getEntityGDSFMetadata<GDSFCoordRepo2>(id);
-            REQUIRE(meta.has_value());
-            REQUIRE(meta->access_count == 11 * GDSFScoreData::kCountScale);
-        }
+        for (auto id : ids1) REQUIRE(countOf<GDSFCoordRepo1>(id) == 11 * kOneAccess);
+        for (auto id : ids2) REQUIRE(countOf<GDSFCoordRepo2>(id) == 11 * kOneAccess);
 
-        // Global sweep (sweeps 1 chunk per repo) + a pass (covers all chunks)
+        // A period of activity; a global sweep (one chunk per repo) and a
+        // pass of each repo (every chunk) age each entry by it, once.
+        TestInternals::advanceActivity(1);
         policy.sweepNow();
         sweepAllAndWait<GDSFCoordRepo1>();
         sweepAllAndWait<GDSFCoordRepo2>();
 
-        // Verify decay happened in BOTH repos
-        // After sweep + pass: entries decayed 1-2× (depending on chunk overlap)
-        for (auto id : ids1) {
-            auto meta = TestInternals::getEntityGDSFMetadata<GDSFCoordRepo1>(id);
-            REQUIRE(meta.has_value());
-            REQUIRE(meta->access_count < 11 * GDSFScoreData::kCountScale);
-        }
-        for (auto id : ids2) {
-            auto meta = TestInternals::getEntityGDSFMetadata<GDSFCoordRepo2>(id);
-            REQUIRE(meta.has_value());
-            REQUIRE(meta->access_count < 11 * GDSFScoreData::kCountScale);
-        }
+        for (auto id : ids1) CHECK(countOf<GDSFCoordRepo1>(id) == agedOnce(11 * kOneAccess));
+        for (auto id : ids2) CHECK(countOf<GDSFCoordRepo2>(id) == agedOnce(11 * kOneAccess));
     }
 
     SECTION("[coordination] nbRepos reflects all enrolled repos") {

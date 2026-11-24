@@ -2,6 +2,7 @@
 #define JCX_RELAIS_CACHE_GDSF_POLICY_H
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -44,7 +45,7 @@ namespace jcailloux::relais::cache {
 // =========================================================================
 
 struct GDSFConfig {
-    float decay_rate = 0.95f;                // x0.95 per sweep; after 14 sweeps: count ~ 49%
+    float decay_rate = 0.95f;                // x0.95 per period of activity (GDSFPolicy::kAgingTicks)
     float histogram_alpha = 0.3f;            // EMA smoothing for histogram merges
     size_t max_memory = 0;                   // L1 memory budget in bytes (0 = from env / unlimited)
     long chunk_count = 8;                    // number of chunks for all ChunkMaps (uniform)
@@ -124,6 +125,102 @@ struct ScoreHistogram {
 };
 
 // =========================================================================
+// Decay — what whole periods of activity take from the access counts
+// =========================================================================
+//
+// A period multiplies a count by the decay rate, truncated: below
+// `linear_below`, that takes one unit away (21 at 0.95). A sweep applies the
+// periods since its chunk's last sweep at once, and leaves what as many
+// sweeps of one period each would leave, however the sweeps split them:
+//   - below `linear_below`, exactly: a unit per period;
+//   - above, the count times rate^periods, truncated once, a little above
+//     what a truncation per period leaves (by less than 1 / (1 − rate)
+//     units: 20 at 0.95), until it falls below `linear_below`, from which
+//     each period left takes a unit: it reaches 0 less than 1 / (1 − rate)
+//     periods after a sweep per period would take it there.
+// One period, as at the default cadence, decays exactly as one sweep of a
+// period does.
+
+struct Decay {
+    static constexpr uint64_t kTabulated = 64;  // periods with their rate^j at hand
+
+    uint64_t periods = 0;
+    uint32_t linear_below = 1;
+    float rate = 1.0f;
+    float factor = 1.0f;                        // rate^periods
+    std::array<float, kTabulated + 1> power{};  // rate^j, j ≤ min(periods, kTabulated)
+
+    /// The decay of `periods` periods at `rate` (see GDSFPolicy::decayOver).
+    static Decay over(uint64_t periods, float rate, uint32_t linear_below) noexcept {
+        Decay d;
+        d.periods = periods;
+        d.linear_below = linear_below;
+        d.rate = rate;
+        if (periods < 2) {
+            d.factor = periods == 1 ? rate : 1.0f;
+            return d;
+        }
+        const uint64_t tabulated = std::min(periods, kTabulated);
+        d.power[0] = 1.0f;
+        for (uint64_t j = 1; j <= tabulated; ++j) d.power[j] = d.power[j - 1] * rate;
+        d.factor = periods <= kTabulated
+            ? d.power[periods]
+            : static_cast<float>(std::pow(static_cast<double>(rate), static_cast<double>(periods)));
+        return d;
+    }
+
+    [[nodiscard]] uint32_t apply(uint32_t count) const noexcept {
+        if (periods == 0) return count;
+        // Below linear_below from the start: a unit per period (the rule
+        // below, for j = 0), the most frequent counts (ghosts, entries of an
+        // access or two) spared the product and the search.
+        if (count < linear_below) return minus(count, periods);
+        const float c = static_cast<float>(count);
+        const auto decayed = static_cast<uint32_t>(c * factor);
+        if (decayed >= linear_below || periods == 1) return decayed;
+        // Fell below linear_below within the periods: at the first period j
+        // that takes it there, then a unit per period left.
+        uint64_t j;
+        float at_j;
+        if (c * power[kTabulated < periods ? kTabulated : periods] < static_cast<float>(linear_below)) {
+            uint64_t lo = 1, hi = std::min(periods, kTabulated);
+            while (lo < hi) {
+                const uint64_t mid = (lo + hi) / 2;
+                if (c * power[mid] < static_cast<float>(linear_below)) hi = mid;
+                else lo = mid + 1;
+            }
+            j = lo;
+            at_j = c * power[j];
+        } else {
+            // Beyond the tabulated periods: a count of 560 or more at 0.95.
+            const double first = std::ceil(std::log(static_cast<double>(linear_below) / c)
+                                           / std::log(static_cast<double>(rate)));
+            j = first >= static_cast<double>(periods) ? periods
+              : first > static_cast<double>(kTabulated) ? static_cast<uint64_t>(first)
+              : kTabulated + 1;
+            at_j = static_cast<float>(c * std::pow(static_cast<double>(rate), static_cast<double>(j)));
+        }
+        const auto below = std::min(static_cast<uint32_t>(at_j), linear_below - 1);
+        return minus(below, periods - j);
+    }
+
+    /// The counts a period takes one unit from, at `rate`: below it, count ×
+    /// rate, truncated, is count − 1. Bounded: a rate near 1 keeps the rest
+    /// on the product.
+    static uint32_t linearBelow(float rate) noexcept {
+        constexpr uint32_t kMax = uint32_t{1} << 16;
+        uint32_t c = 1;
+        while (c < kMax && static_cast<uint32_t>(static_cast<float>(c) * rate) == c - 1) ++c;
+        return c;
+    }
+
+private:
+    static uint32_t minus(uint32_t count, uint64_t units) noexcept {
+        return count > units ? count - static_cast<uint32_t>(units) : 0;
+    }
+};
+
+// =========================================================================
 // Type-erased repo entry for the global registry
 // =========================================================================
 
@@ -176,6 +273,7 @@ public:
     void configure(const GDSFConfig& cfg) {
         std::lock_guard exclusion(sweep_mu_);
         config_ = cfg;
+        linear_below_ = detail::Decay::linearBelow(cfg.decay_rate);
         if (cfg.max_memory > 0) max_memory_ = cfg.max_memory;
     }
 
@@ -239,34 +337,55 @@ public:
     /// Number of chunks (uniform across all ChunkMaps).
     long chunkCount() const { return config_.chunk_count; }
 
-    /// Constant decay rate for temporal aging of access counts.
-    /// Applied to every entry during each sweep pass.
-    ///
-    /// Decay controls score aging (how fast old access patterns fade).
-    /// A constant rate preserves relative score differentiation across
-    /// sweeps: after N sweeps at rate r, ratio A/B is unchanged.
+    /// The factor an access count decays by per period of activity
+    /// (kAgingTicks). Decay controls score aging (how fast old access
+    /// patterns fade). A constant rate preserves relative score
+    /// differentiation: after N periods at rate r, ratio A/B is unchanged.
     /// Pressure-adaptive decay destroyed differentiation under load
     /// (0.25^3 ≈ 0.016 — all scores converge to zero in 3 sweeps).
     float decayRate() const {
         return config_.decay_rate;
     }
 
+    /// One period of activity, in ticks (see tickInsertion): the counts
+    /// decay by decayRate() per period, however many sweeps run meanwhile.
+    /// Under pressure the sweeps run more often, to find what to evict: the
+    /// memory of the scores does not shorten with them. 4096 is one cycle of
+    /// sweeps at the default cadence (a sweep per 512 ticks, 8 chunks): a
+    /// sweep at that cadence ages its chunk by decayRate(), once.
+    static constexpr uint64_t kAgingTicks = 4096;
+
+    /// The ticks counted since the process started: the activity the counts
+    /// age with. Never goes back. Relaxed: a sweep reads it as it starts a
+    /// chunk.
+    uint64_t ticks() const noexcept {
+        return insertion_counter_.load(std::memory_order_relaxed);
+    }
+
+    /// What `periods` periods of activity take from the counts (see
+    /// detail::Decay). Read by the sweeps, excluded from configure().
+    detail::Decay decayOver(uint64_t periods) const noexcept {
+        return detail::Decay::over(periods, config_.decay_rate, linear_below_);
+    }
+
     // =====================================================================
     // Deterministic Cleanup Trigger
     // =====================================================================
 
-    /// Tick the global insertion counter. Every kCleanupMask+1 ticks, asks the
-    /// maintenance thread for a global sweep and returns: the sweep never runs
-    /// on the ticking thread. Tick sources (see CacheTier::tickSweep):
+    /// Tick the global insertion counter, the activity the counts age with
+    /// (see kAgingTicks). Every kCleanupMask+1 ticks, asks the maintenance
+    /// thread for a global sweep and returns: the sweep never runs on the
+    /// ticking thread. Tick sources (see CacheTier::tickSweep):
     ///   - Entry stored: a fill admitted from the database, or a write, which
     ///     the budget does not gate — maintenance sweeps
     ///   - New ghost (a fill not admitted, key seen first) — tracking
     ///   - Qualified ghost re-access (over budget, score ≥ threshold) — eviction demand
     ///   - List modification tracked
+    /// Counted with the sweeps disabled too: the forced passes age the counts
+    /// with it.
     void tickInsertion() {
-        if (kCleanupFrequencyLog2 > 0
-                && (insertion_counter_.fetch_add(1, std::memory_order_relaxed)
-                    & kCleanupMask) == kCleanupMask) {
+        const uint64_t tick = insertion_counter_.fetch_add(1, std::memory_order_relaxed);
+        if (kCleanupFrequencyLog2 > 0 && (tick & kCleanupMask) == kCleanupMask) {
             requestSweep();
         }
     }
@@ -620,7 +739,13 @@ private:
         cached_threshold_.store(0.0f, std::memory_order_relaxed);
         histogram_.reset();
         building_histogram_.reset();
-        insertion_counter_.store(0, std::memory_order_relaxed);
+        // The activity goes on, the tiers age their chunks with it; the next
+        // sweep is asked for a full count of ticks after the reset.
+        if constexpr (kCleanupFrequencyLog2 > 0) {
+            const uint64_t ticks = insertion_counter_.load(std::memory_order_relaxed);
+            insertion_counter_.store((ticks + kCleanupMask) & ~uint64_t{kCleanupMask},
+                                     std::memory_order_relaxed);
+        }
         sweep_cursor_.store(0, std::memory_order_relaxed);
         last_cycle_tp_ = {};
         avg_cycle_interval_us_.store(0.0f, std::memory_order_relaxed);
@@ -638,6 +763,7 @@ private:
     }
 
     GDSFConfig config_{};
+    uint32_t linear_below_ = detail::Decay::linearBelow(GDSFConfig{}.decay_rate);
     size_t max_memory_;
 
     // Repo registry (reader-writer lock: enroll=write, threshold/sweep=read)
@@ -649,8 +775,9 @@ private:
     detail::ScoreHistogram building_histogram_{};  // temporary, rebuilt each sweep
     std::atomic<float> cached_threshold_{0.0f};
 
-    // Deterministic insertion counter (replaces probabilistic hash-based trigger)
-    std::atomic<uint32_t> insertion_counter_{0};
+    // Deterministic insertion counter (replaces probabilistic hash-based
+    // trigger), and the activity the counts age with: never goes back.
+    std::atomic<uint64_t> insertion_counter_{0};
 
     // Global chunk cursor — all repos sweep the same chunk per sweep round.
     std::atomic<uint32_t> sweep_cursor_{0};

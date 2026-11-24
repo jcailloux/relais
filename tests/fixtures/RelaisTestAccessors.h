@@ -449,10 +449,27 @@ struct TestInternals {
         return total;
     }
 
-    /// Ticks counted toward the maintenance sweep since the last reset.
-    static uint32_t sweepTicks() {
+    /// Ticks counted toward the maintenance sweep: compare two readings.
+    static uint64_t sweepTicks() {
         return jcailloux::relais::cache::GDSFPolicy::instance()
             .insertion_counter_.load(std::memory_order_relaxed);
+    }
+
+    /// Counts `periods` periods of activity (GDSFPolicy::kAgingTicks each),
+    /// as as many stores would, without asking for the sweeps they would:
+    /// whole periods keep the sweeps' count of ticks where it was.
+    static void advanceActivity(uint64_t periods) {
+        using Policy = jcailloux::relais::cache::GDSFPolicy;
+        Policy::instance().insertion_counter_.fetch_add(
+            periods * Policy::kAgingTicks, std::memory_order_relaxed);
+    }
+
+    /// Counts `ticks` ticks of activity without asking for sweeps; less than
+    /// a period moves the sweeps' count of ticks, which the next reset
+    /// realigns.
+    static void advanceTicks(uint64_t ticks) {
+        jcailloux::relais::cache::GDSFPolicy::instance().insertion_counter_.fetch_add(
+            ticks, std::memory_order_relaxed);
     }
 
     /// Ticks of one full sweep cycle: every chunk of the policy swept once.
@@ -472,6 +489,21 @@ struct TestInternals {
     /// Forced passes waiting for the sweep exclusion.
     static uint32_t passesWaiting() {
         return jcailloux::relais::cache::GDSFPolicy::instance().passes_waiting_.load();
+    }
+
+    /// Starts the periods of every chunk of Repo's entity tier at the current
+    /// activity: a sweep a period of activity later ages its chunk by one,
+    /// though early or late by less than half a period. Without it, a tier
+    /// sweeps on the periods its chunks started with, which earlier tests
+    /// moved.
+    template<typename Repo>
+    static void startAgingNow() { startTierAgingNow(Repo::tier()); }
+
+    /// startAgingNow, for a tier of its own.
+    template<typename Tier>
+    static void startTierAgingNow(Tier& tier) {
+        const uint64_t now = jcailloux::relais::cache::GDSFPolicy::instance().ticks();
+        for (auto& aged_to : tier.aging_.aged_to) aged_to.store(now, std::memory_order_relaxed);
     }
 
     /// Reset per-repo GDSF state (avg_construction_time).

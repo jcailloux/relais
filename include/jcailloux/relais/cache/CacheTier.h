@@ -226,9 +226,9 @@ public:
     /// every fill (find, findMany, a list page):
     ///   1. the gate's first check (see AlwaysAdmit);
     ///   2. with GDSF: the count the entry would start from (its ghost's,
-    ///      raised by this access); the score it would have after the next
-    ///      decay, against the eviction threshold (it would survive the next
-    ///      sweep); and the room the budget leaves. A value that fails either
+    ///      raised by this access); the score it would have after a period
+    ///      of decay, against the eviction threshold (it would survive the
+    ///      next sweep); and the room the budget leaves. A value that fails either
     ///      is not stored: a newcomer leaves a ghost, which counts its next
     ///      accesses;
     ///   3. a tick of the maintenance sweep, when the value is stored, when a
@@ -421,6 +421,8 @@ public:
         struct GhostDecay { Key key; uint32_t decayed_count; };
         using GhostDecays = LedgerList<GhostDecay, kHasGDSF>;
         GhostDecays* ghost_decays = nullptr;
+        // The periods of activity since the chunk's last sweep (see ChunkAging).
+        Decay decay{};
     };
 
     struct SweepResult {
@@ -455,6 +457,8 @@ public:
             if constexpr (kHasGDSF) {
                 ctx.ghost_candidates = &candidates;
                 ctx.ghost_decays = &ghost_decays;
+                assert(n_chunks <= static_cast<long>(ChunkAging::kChunks));
+                ctx.decay = aging_.sweep(chunk_id);
             }
 
             size_t removed = 0;
@@ -639,7 +643,52 @@ private:
         return relais::detail::blockBytes(block_size, block) + relais::detail::heapBytes(v);
     }
 
+    /// The activity (GDSFPolicy::ticks) up to which the counts of each chunk
+    /// are aged, in whole periods (GDSFPolicy::kAgingTicks). A sweep ages its
+    /// chunk for the periods since, rounded to the nearest, and carries the
+    /// rest to the chunk's next sweep: the periods follow the activity,
+    /// however the sweeps split it. Rounded, the sweeps of a steady cadence,
+    /// a period apart, age a period each, though each comes early or late.
+    /// The first sweep of a chunk ages it for the periods since the tier was
+    /// built, and starts its periods there: at a sweep of the cadence, not
+    /// half a period off it, where early and late sweeps would age none and
+    /// two in turn. Written by the sweeps, which run one at a time.
+    struct ChunkAging {
+        static constexpr size_t kChunks = 64;  // the most chunks a tier is swept in
+        static constexpr uint64_t kNever = UINT64_MAX;
+
+        const uint64_t built_at = GDSFPolicy::instance().ticks();
+        std::array<std::atomic<uint64_t>, kChunks> aged_to;
+
+        ChunkAging() {
+            for (auto& a : aged_to) a.store(kNever, std::memory_order_relaxed);
+        }
+
+        /// The decay the sweep of `chunk_id` applies, as it starts.
+        Decay sweep(long chunk_id) {
+            constexpr uint64_t kPeriod = GDSFPolicy::kAgingTicks;
+            auto& policy = GDSFPolicy::instance();
+            const uint64_t now = policy.ticks();
+            auto& slot = aged_to[static_cast<size_t>(chunk_id) % kChunks];
+            const uint64_t from = slot.load(std::memory_order_relaxed);
+            uint64_t periods;
+            if (from == kNever) {
+                periods = (now - built_at + kPeriod / 2) / kPeriod;
+                slot.store(now, std::memory_order_relaxed);
+            } else {
+                // Rounded, `from` is less than half a period ahead of `now`.
+                const int64_t half_on = static_cast<int64_t>(now - from)
+                                      + static_cast<int64_t>(kPeriod / 2);
+                periods = half_on > 0 ? static_cast<uint64_t>(half_on) / kPeriod : 0;
+                slot.store(from + periods * kPeriod, std::memory_order_relaxed);
+            }
+            return policy.decayOver(periods);
+        }
+    };
+    struct NoAging {};
+
     Map map_;
+    [[no_unique_address]] std::conditional_t<kHasGDSF, ChunkAging, NoAging> aging_;
     std::atomic<float> avg_cost_us_{0.0f};
     uint8_t chunk_bits_{0};
     size_t chunk_mask_{0};
@@ -780,12 +829,13 @@ private:
         if constexpr (kHasGDSF) {
             auto& gdsf = const_cast<Metadata&>(meta).gdsfData();
 
-            // Inline decay
-            float dr = GDSFPolicy::instance().decayRate();
-            uint32_t old_count = gdsf.rawCount();
-            gdsf.access_count.store(
-                static_cast<uint32_t>(static_cast<float>(old_count) * dr),
-                std::memory_order_relaxed);
+            // Inline decay, for the periods of activity since the chunk's
+            // last sweep. None: the count is left to the hits that bump it.
+            const uint32_t old_count = gdsf.rawCount();
+            if (ctx.decay.periods > 0) {
+                gdsf.access_count.store(ctx.decay.apply(old_count),
+                                        std::memory_order_relaxed);
+            }
 
             // Score
             size_t entry_bytes = entry.bytes();
@@ -819,18 +869,17 @@ private:
         }
     }
 
-    /// Ghost cleanup: decay or remove. Surviving ghosts are collected for post-sweep update.
+    /// Ghost cleanup: decay or remove, as an entry decays. The ghosts whose
+    /// count decayed are collected for post-sweep update.
     bool ghostCleanupPred(const Key& key, TaggedEntry te,
                            CleanupContext& ctx) {
-        float dr = GDSFPolicy::instance().decayRate();
-        uint32_t count = te.ghostCount();
-        uint32_t decayed = static_cast<uint32_t>(
-            static_cast<float>(count) * dr);
+        const uint32_t count = te.ghostCount();
+        const uint32_t decayed = ctx.decay.apply(count);
         if (decayed == 0) {
             GDSFPolicy::instance().recordEntry(0.0f, Map::slotBytes(key));
             return true;
         }
-        if (ctx.ghost_decays) {
+        if (decayed != count && ctx.ghost_decays) {
             ctx.ghost_decays->push_back({key, decayed});
         }
         return false;
