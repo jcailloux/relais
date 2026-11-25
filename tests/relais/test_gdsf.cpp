@@ -48,6 +48,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <set>
 #include <span>
 #include <string>
@@ -1933,12 +1934,151 @@ void captureLog(jcailloux::relais::log::Level, const char* msg, size_t len) {
     tl_logged.assign(msg, len);
 }
 
+using jcailloux::relais::BlockWeigher;
+
+/// A container of another library: one block it allocates with new[], and a
+/// label. relais has no rule for it: its HeapBytes says what it holds.
+class Buffer {
+public:
+    Buffer() = default;
+    explicit Buffer(size_t capacity, std::string label = {})
+        : data_(new char[capacity]), capacity_(capacity), label_(std::move(label)) {}
+    Buffer(const Buffer& o) : Buffer(o.capacity_, o.label_) {}
+    Buffer& operator=(const Buffer&) = delete;
+    ~Buffer() { delete[] data_; }
+
+    [[nodiscard]] const char* data() const noexcept { return data_; }
+    [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] const std::string& label() const noexcept { return label_; }
+
+private:
+    char* data_ = nullptr;
+    size_t capacity_ = 0;
+    std::string label_;
+};
+
+/// A struct glaze weighs member by member, down to the Buffer's HeapBytes.
+struct Shelf {
+    std::string name;
+    Buffer buffer;
+};
+
+/// A type whose block is out of reach: its library keeps the address to
+/// itself. Its HeapBytes weighs the block at the most room it may take.
+constexpr size_t kSealedBytes = 100;
+class Sealed {
+public:
+    Sealed() : bytes_(std::make_unique<std::array<char, kSealedBytes>>()) {}
+    Sealed(const Sealed&) : Sealed() {}
+    Sealed& operator=(const Sealed&) = delete;
+
+private:
+    std::unique_ptr<std::array<char, kSealedBytes>> bytes_;
+};
+
+/// Shapes held through their base: relais refuses a std::unique_ptr to a
+/// polymorphic type, whose object may be larger than the type pointed to.
+/// Each shape knows its own block.
+struct Shape {
+    virtual ~Shape() = default;
+    [[nodiscard]] virtual size_t heldBytes(BlockWeigher& w) const = 0;
+};
+struct Circle final : Shape {
+    std::string name;
+    explicit Circle(std::string n) : name(std::move(n)) {}
+    // `new Circle` made the block: `this` is its start.
+    [[nodiscard]] size_t heldBytes(BlockWeigher& w) const override {
+        return w.block(this, sizeof(Circle)) + w(name);
+    }
+};
+
+/// A struct glaze could weigh: its HeapBytes adds 1000 bytes that reflection
+/// could not give, so the count shows which of the two weighed it.
+struct Labelled { std::string text; };
+constexpr size_t kLabelledExtra = 1000;
+
+/// An entity whose struct has a HeapBytes: it is consulted before the
+/// mapping's heapBytes, which says 7 here.
+struct Memo { int64_t id = 0; std::string text; };
+struct MemoMapping {
+    static constexpr bool read_only = true;
+    struct TraitsType { enum class Field : uint8_t {}; };
+    template<typename E> static auto key(const E& e) noexcept { return e.id; }
+    template<typename E>
+    static std::optional<E> fromRow(const jcailloux::relais::io::PgResult::Row&) { return std::nullopt; }
+    template<typename E>
+    static jcailloux::relais::io::PgParams toInsertParams(const E&) { return {}; }
+    template<typename T>
+    static constexpr auto glaze_value = glz::object("id", &T::id, "text", &T::text);
+    static size_t heapBytes(const Memo&) { return 7; }
+};
+using MemoEntity = jcailloux::relais::Entity<Memo, MemoMapping>;
+
+/// An entity whose struct frees nothing, so owns nothing.
+struct Tally { int64_t id = 0; int64_t count = 0; };
+struct TallyMapping {
+    static constexpr bool read_only = true;
+    struct TraitsType { enum class Field : uint8_t {}; };
+    template<typename E> static auto key(const E& e) noexcept { return e.id; }
+    template<typename E>
+    static std::optional<E> fromRow(const jcailloux::relais::io::PgResult::Row&) { return std::nullopt; }
+    template<typename E>
+    static jcailloux::relais::io::PgParams toInsertParams(const E&) { return {}; }
+    template<typename T>
+    static constexpr auto glaze_value = glz::object("id", &T::id, "count", &T::count);
+};
+using TallyEntity = jcailloux::relais::Entity<Tally, TallyMapping>;
+
+/// A hasher that holds state: relais refuses the hash containers that use it.
+struct SeededHash {
+    uint64_t seed = 0;
+    size_t operator()(int64_t k) const { return std::hash<int64_t>{}(k) ^ seed; }
+};
+
+/// A deleter other than the default one: relais refuses the pointers that use it.
+struct FreeDeleter {
+    void operator()(int* p) const { std::free(p); }
+};
+
 }  // namespace
 
 template<>
 struct glz::meta<MetaListed> {
     using T = MetaListed;
     static constexpr auto value = glz::object("label", &T::label, "rank", &T::rank, "notes", &T::notes);
+};
+
+template<>
+struct jcailloux::relais::HeapBytes<Buffer> {
+    size_t operator()(const Buffer& b, BlockWeigher& w) const {
+        return w.block(b.data(), b.capacity()) + w(b.label());
+    }
+};
+
+template<>
+struct jcailloux::relais::HeapBytes<Sealed> {
+    size_t operator()(const Sealed&, BlockWeigher& w) const {
+        return w.unread<kSealedBytes>();
+    }
+};
+
+template<>
+struct jcailloux::relais::HeapBytes<std::unique_ptr<Shape>> {
+    size_t operator()(const std::unique_ptr<Shape>& shape, BlockWeigher& w) const {
+        return shape ? shape->heldBytes(w) : 0;
+    }
+};
+
+template<>
+struct jcailloux::relais::HeapBytes<Labelled> {
+    size_t operator()(const Labelled& l, BlockWeigher& w) const {
+        return w(l.text) + kLabelledExtra;
+    }
+};
+
+template<>
+struct jcailloux::relais::HeapBytes<Memo> {
+    size_t operator()(const Memo& m, BlockWeigher& w) const { return w(m.text); }
 };
 
 TEST_CASE("Entry bytes - heapBytes names every block a value owns, at its request",
@@ -2186,6 +2326,156 @@ TEST_CASE("Entry bytes - heapBytes matches the blocks libstdc++ allocates",
     }
 }
 #endif
+
+/// The most room a block of N bytes may take, as BlockWeigher::unread weighs
+/// it, is no less than the room of any block of N bytes malloc serves.
+template<size_t N>
+void checkUnreadBound() {
+    BlockWeigher w;
+    CHECK(w.unread<N>() == BlockSizes::process().mostBytes(N));
+    std::array<void*, 64> blocks{};
+    size_t most = 0;
+    for (void*& p : blocks) {
+        p = std::malloc(N);
+        most = std::max(most, malloc_usable_size(p) + relais_test::heapBlockHeader());
+    }
+    for (void* p : blocks) std::free(p);
+    CAPTURE(N, most);
+    CHECK(w.unread<N>() >= most);
+}
+
+TEST_CASE("Entry bytes - a HeapBytes specialization weighs a type relais has no rule for",
+          "[gdsf][entry-bytes]")
+{
+    namespace hb = jcailloux::relais::detail::heap_bytes;
+
+    SECTION("[entry-bytes] it names the blocks; each weighs its request when blocks are not read") {
+        WeighRequests requests;
+        BlockWeigher w;
+        CHECK(heapBytes(Buffer(100, kLong)) == 100 + kLongBytes);
+        CHECK(heapBytes(Buffer(100, "short")) == 100);
+        CHECK(heapBytes(Buffer{}) == 0);                    // no block
+        CHECK(heapBytes(Sealed{}) == kSealedBytes);         // the most room: its request here
+        CHECK(heapBytes(std::unique_ptr<Shape>(std::make_unique<Circle>(kLong)))
+              == sizeof(Circle) + kLongBytes);
+        CHECK(heapBytes(std::unique_ptr<Shape>{}) == 0);
+        CHECK(w.block(nullptr, 64) == 0);
+    }
+
+    SECTION("[entry-bytes] relais's rules reach it, and it reaches relais's rules") {
+        WeighRequests requests;
+        std::vector<Buffer> buffers;
+        buffers.reserve(2);
+        buffers.emplace_back(10);
+        buffers.emplace_back(20, kLong);
+        CHECK(heapBytes(buffers) == 2 * sizeof(Buffer) + 10 + 20 + kLongBytes);
+        CHECK(heapBytes(Shelf{kLong, Buffer(30, kLong)}) == kLongBytes + 30 + kLongBytes);
+        CHECK(heapBytes(std::optional<Buffer>(std::in_place, 40)) == 40);
+    }
+
+    SECTION("[entry-bytes] it comes before glaze's reflection, and before an entity's mapping") {
+        WeighRequests requests;
+        STATIC_REQUIRE(glz::reflectable<Labelled>);
+        CHECK(heapBytes(Labelled{kLong}) == kLongBytes + kLabelledExtra);
+        STATIC_REQUIRE(MappingCountsHeap<MemoMapping, Memo>);
+        MemoEntity memo;
+        memo.text = kLong;
+        CHECK(memo.memoryUsage() == sizeof(MemoEntity) + kLongBytes);
+    }
+
+    SECTION("[entry-bytes] relais weighs its own types through it") {
+        using Fn = jcailloux::relais::detail::WeighedFunction<bool(int64_t)>;
+        using LedgerKeys = jcailloux::relais::cache::detail::LedgerSet<
+            int64_t, jcailloux::relais::cache::detail::AutoHash<int64_t>, true>;
+        STATIC_REQUIRE(hb::has_heap_bytes_rule<NoteEntity>);
+        STATIC_REQUIRE(hb::has_heap_bytes_rule<TestOrderEntity>);
+        STATIC_REQUIRE(hb::has_heap_bytes_rule<ItemPage>);
+        STATIC_REQUIRE(hb::has_heap_bytes_rule<jcailloux::relais::list::detail::Cursor>);
+        STATIC_REQUIRE(hb::has_heap_bytes_rule<Fn>);
+        STATIC_REQUIRE(hb::has_heap_bytes_rule<LedgerKeys>);
+        // An entity whose struct frees nothing owns nothing: no rule needed.
+        STATIC_REQUIRE_FALSE(hb::has_heap_bytes_rule<TallyEntity>);
+        CHECK(TallyEntity{}.memoryUsage() == sizeof(TallyEntity));
+        STATIC_REQUIRE_FALSE(hb::has_heap_bytes_rule<std::string>);
+    }
+
+    SECTION("[entry-bytes] the types relais weighs itself, which a specialization may not") {
+        STATIC_REQUIRE(hb::weighed_by_relais<int64_t>);
+        STATIC_REQUIRE(hb::weighed_by_relais<Tally>);                        // frees nothing
+        STATIC_REQUIRE(hb::weighed_by_relais<std::string>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::vector<std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::vector<bool>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::map<int64_t, std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::list<std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::deque<std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::unordered_map<int64_t, std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::optional<std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::variant<int64_t, std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::pair<std::string, int64_t>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::tuple<std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::array<std::string, 2>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::unique_ptr<std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<glz::raw_json>);
+        // Refused, or without a rule: a specialization weighs them.
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::pmr::string>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::pmr::vector<int64_t>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::unordered_map<int64_t, int64_t, SeededHash>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::unique_ptr<Shape>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::unique_ptr<int, FreeDeleter>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<
+            std::vector<int64_t, jcailloux::relais::cache::detail::LedgerAllocator<int64_t>>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::shared_ptr<std::string>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<Buffer>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<Labelled>);              // a struct
+    }
+
+#if defined(__GLIBCXX__)
+    SECTION("[entry-bytes] it matches the blocks the value holds") {
+        auto check = [](const auto& v) {
+            auto [held, counted] = heldAndCounted(v);
+            CHECK(counted == held);
+        };
+        check(Buffer(100, kLong));
+        check(Buffer(5'000));
+        check(Shelf{kLong, Buffer(30, kLong)});
+        check(std::vector<std::optional<Buffer>>{std::nullopt, Buffer(64, kLong)});
+        auto [held, counted] = builtAndCounted([] {
+            return std::unique_ptr<Shape>(std::make_unique<Circle>(kLong));
+        });
+        CHECK(counted == held);
+    }
+#endif
+
+    SECTION("[block-bytes] block() reads the block itself, not its request") {
+        auto roomOf = [](const void* block) {
+            return malloc_usable_size(const_cast<void*>(block)) + relais_test::heapBlockHeader();
+        };
+        std::optional<Buffer> buffer;
+        {
+            relais_test::GenerousNew generous;
+            buffer.emplace(5'000, kLong);
+        }
+        CHECK(heapBytes(*buffer) == roomOf(buffer->data()) + roomOf(buffer->label().data()));
+        CHECK(heapBytes(*buffer) > blockBytes(5'000) + blockBytes(kLongBytes));
+
+        // operator new(0) still hands out a block: it is read too.
+        void* empty = ::operator new(0);
+        CHECK(BlockWeigher{}.block(empty, 0) == roomOf(empty));
+        ::operator delete(empty);
+    }
+
+    SECTION("[block-bytes] unread() weighs the most room a block out of reach may take") {
+        checkUnreadBound<1>();
+        checkUnreadBound<24>();
+        checkUnreadBound<64>();
+        checkUnreadBound<kSealedBytes>();
+        checkUnreadBound<1'000>();
+        checkUnreadBound<BlockSizes::kTableLimit>();
+        auto [held, counted] = builtAndCounted([] { return Sealed{}; });
+        CHECK(counted == BlockWeigher{}.unread<kSealedBytes>());
+        CHECK(counted >= held);
+    }
+}
 
 TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
           "[gdsf][block-bytes]")

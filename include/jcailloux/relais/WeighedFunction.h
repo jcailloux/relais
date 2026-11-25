@@ -33,7 +33,7 @@ class WeighedFunction<R(Args...)> {
         virtual R call(Args... args) const = 0;
         [[nodiscard]] virtual Callable* clone() const = 0;
         /// Its own block and what the callable owns.
-        [[nodiscard]] virtual size_t heldBytes() const = 0;
+        [[nodiscard]] virtual size_t heldBytes(BlockWeigher& w) const = 0;
     };
 
     template<typename F>
@@ -45,12 +45,14 @@ class WeighedFunction<R(Args...)> {
         R call(Args... args) const override { return std::invoke(f, std::forward<Args>(args)...); }
         [[nodiscard]] Callable* clone() const override { return new Model(*this); }
         // `new Model` made the block: `this` is its start.
-        [[nodiscard]] size_t heldBytes() const override {
-            return blockBytes(sizeof(Model), this) + heapBytes(f);
+        [[nodiscard]] size_t heldBytes(BlockWeigher& w) const override {
+            return w.block(this, sizeof(Model)) + w(f);
         }
     };
 
     std::unique_ptr<Callable> callable_;
+
+    friend struct ::jcailloux::relais::HeapBytes<WeighedFunction>;
 
 public:
     WeighedFunction() noexcept = default;
@@ -73,13 +75,20 @@ public:
     R operator()(Args... args) const { return callable_->call(std::forward<Args>(args)...); }
 
     explicit operator bool() const noexcept { return callable_ != nullptr; }
-
-    /// sizeof, plus the callable's block and what it owns (see heapBytes).
-    [[nodiscard]] size_t memoryUsage() const {
-        return sizeof(*this) + (callable_ ? callable_->heldBytes() : 0);
-    }
 };
 
 }  // namespace jcailloux::relais::detail
+
+namespace jcailloux::relais {
+
+/// A WeighedFunction: the callable's block, and what the callable owns.
+template<typename R, typename... Args>
+struct HeapBytes<detail::WeighedFunction<R(Args...)>> {
+    size_t operator()(const detail::WeighedFunction<R(Args...)>& fn, BlockWeigher& w) const {
+        return fn.callable_ ? fn.callable_->heldBytes(w) : 0;
+    }
+};
+
+}  // namespace jcailloux::relais
 
 #endif  // JCX_RELAIS_WEIGHED_FUNCTION_H

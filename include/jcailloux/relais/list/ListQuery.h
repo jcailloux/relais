@@ -38,12 +38,6 @@ struct Cursor {
     [[nodiscard]] bool empty() const noexcept { return data.empty(); }
     [[nodiscard]] size_t size() const noexcept { return data.size(); }
 
-    /// The bytes this cursor holds: the object, and its bytes' array. Its
-    /// glz::meta encodes it, so heapBytes reads its heap from here.
-    [[nodiscard]] size_t memoryUsage() const {
-        return sizeof(*this) + relais::detail::heapBytes(data);
-    }
-
     [[nodiscard]] std::string encode() const {
         if (data.empty()) return "";
         // Base64 encoding
@@ -177,6 +171,19 @@ struct ListQuery {
 }  // namespace detail
 
 }  // namespace jcailloux::relais::list
+
+namespace jcailloux::relais {
+
+/// A cursor: its bytes' array. Its glz::meta encodes it rather than lists
+/// its members, so glaze's reflection does not show them.
+template<>
+struct HeapBytes<list::detail::Cursor> {
+    size_t operator()(const list::detail::Cursor& c, BlockWeigher& w) const {
+        return w(c.data);
+    }
+};
+
+}  // namespace jcailloux::relais
 
 // =============================================================================
 // Glaze metadata for serialization

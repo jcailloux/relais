@@ -425,7 +425,7 @@ struct FilterRows {
 
 /// The rows of a set of keys. Every copy shares the set, which reports what
 /// it holds to the L1 ledger for as long as it lives, when the L1 counts
-/// bytes (see KeySet): nothing is weighed here.
+/// bytes (see KeySet): nothing is weighed here (HeapBytes<KeyRows>, below).
 template<typename E, typename Key>
 struct KeyRows {
     using Keys = KeySet<Key, cache::GDSFPolicy::enabled>;
@@ -437,8 +437,6 @@ struct KeyRows {
     RowMatch operator()(const E& e) const {
         return keys->contains(Key(e.key())) ? RowMatch::Maybe : RowMatch::No;
     }
-
-    [[nodiscard]] size_t memoryUsage() const noexcept { return sizeof(*this); }
 };
 
 /// The rows a predicate may hold for, as a list tracker tests them.
@@ -462,5 +460,16 @@ template<typename E, typename Descriptor>
 }
 
 }  // namespace jcailloux::relais::detail
+
+namespace jcailloux::relais {
+
+/// The rows of a set of keys: the shared set reports what it holds to the L1
+/// ledger itself.
+template<typename E, typename Key>
+struct HeapBytes<detail::KeyRows<E, Key>> {
+    size_t operator()(const detail::KeyRows<E, Key>&, BlockWeigher&) const { return 0; }
+};
+
+}  // namespace jcailloux::relais
 
 #endif  // JCX_RELAIS_REPOSITORY_ROWMATCH_H

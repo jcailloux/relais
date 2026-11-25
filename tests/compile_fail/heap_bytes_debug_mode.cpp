@@ -2,8 +2,8 @@
 // compile: its iterators wrap the ones that hold a node's, a word's or a
 // buffer's address, and its hash table's and deque's own bookkeeping comes
 // before the bucket array's and the map's addresses. The definition picks the
-// container; READABLE, the containers whose blocks it leaves in reach, which
-// must compile.
+// container; READABLE, the containers whose blocks it leaves in reach, and
+// RULE, a HeapBytes specialization for one it hides, which must compile.
 #define _GLIBCXX_DEBUG 1
 
 #include <deque>
@@ -27,6 +27,13 @@ using Held = std::list<int>;
 using Held = std::deque<int>;
 #elif defined(READABLE)
 using Held = std::pair<std::string, std::vector<std::string>>;
+#elif defined(RULE)
+using Held = std::map<int, int>;
+
+template<>
+struct jcailloux::relais::HeapBytes<Held> {
+    size_t operator()(const Held& m, BlockWeigher& w) const { return m.size() * w.unread<48>(); }
+};
 #endif
 
 size_t count(const Held& held) {

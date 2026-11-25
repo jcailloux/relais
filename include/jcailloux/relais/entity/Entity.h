@@ -90,16 +90,9 @@ public:
     using MappingType = Mapping;
 
     /// The bytes this entity holds: the object, plus the room its members'
-    /// heap blocks take at the allocator. Generated mappings count member by
-    /// member; a hand-written one without heapBytes is counted through glaze's
-    /// reflection of the struct.
+    /// heap blocks take at the allocator (HeapBytes<Entity>, below).
     [[nodiscard]] size_t memoryUsage() const {
-        const auto& s = static_cast<const Struct&>(*this);
-        if constexpr (requires { Mapping::heapBytes(s); }) {
-            return sizeof(*this) + Mapping::heapBytes(s);
-        } else {
-            return sizeof(*this) + ::jcailloux::relais::detail::heapBytes(s);
-        }
+        return sizeof(*this) + ::jcailloux::relais::detail::heapBytes(*this);
     }
 
     // =========================================================================
@@ -142,6 +135,41 @@ public:
         return entity;
     }
 
+};
+
+namespace detail {
+
+/// What a hand-written mapping's dynamicSize counts of the struct's heap, as
+/// 4.0 added it to memoryUsage(): added still, until 5.0 removes it.
+template<typename Mapping, typename Struct>
+[[deprecated("relais: Mapping::dynamicSize is deprecated, and 5.0 removes it; specialize "
+             "jcailloux::relais::HeapBytes for the entity's struct instead")]]
+size_t deprecatedDynamicSize(const Struct& s) {
+    return Mapping::dynamicSize(s);
+}
+
+}  // namespace detail
+
+/// The room an entity's members' heap blocks take: what HeapBytes<Struct>
+/// returns when the struct has a specialization; else what a hand-written
+/// mapping's dynamicSize counts (deprecated); else the generated mapping's
+/// heapBytes, member by member; else the struct's members, through glaze's
+/// reflection. An entity whose struct frees nothing owns nothing.
+template<typename Struct, typename Mapping>
+    requires (!std::is_trivially_destructible_v<Struct>)
+struct HeapBytes<Entity<Struct, Mapping>> {
+    size_t operator()(const Entity<Struct, Mapping>& e, BlockWeigher& w) const {
+        const auto& s = static_cast<const Struct&>(e);
+        if constexpr (detail::heap_bytes::has_heap_bytes_rule<Struct>) {
+            return w(s);
+        } else if constexpr (requires { Mapping::dynamicSize(s); }) {
+            return detail::deprecatedDynamicSize<Mapping>(s);
+        } else if constexpr (requires { Mapping::heapBytes(s); }) {
+            return Mapping::heapBytes(s);
+        } else {
+            return w(s);
+        }
+    }
 };
 
 }  // namespace jcailloux::relais

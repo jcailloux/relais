@@ -93,13 +93,10 @@ public:
     // Memory tracking
     // =========================================================================
 
-    /// The bytes this page holds: the object, and the room the heap blocks take
-    /// at the allocator: the item array (at its capacity), each item's blocks,
-    /// and the cursor's.
+    /// The bytes this page holds: the object, and the room its heap blocks
+    /// take at the allocator (HeapBytes<ListWrapper>, below).
     [[nodiscard]] size_t memoryUsage() const {
-        return sizeof(*this)
-            + relais::detail::heapBytes(items)
-            + relais::detail::heapBytes(next_cursor);
+        return sizeof(*this) + relais::detail::heapBytes(*this);
     }
 
     // =========================================================================
@@ -131,6 +128,19 @@ public:
 };
 
 }  // namespace jcailloux::relais::list
+
+namespace jcailloux::relais {
+
+/// A list page: its item array, at its capacity, what each item holds, and
+/// its cursor's characters.
+template<typename Item>
+struct HeapBytes<list::ListWrapper<Item>> {
+    size_t operator()(const list::ListWrapper<Item>& page, BlockWeigher& w) const {
+        return w(page.items) + w(page.next_cursor);
+    }
+};
+
+}  // namespace jcailloux::relais
 
 // =============================================================================
 // Glaze metadata for ListWrapper<Item>

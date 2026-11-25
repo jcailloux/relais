@@ -340,6 +340,12 @@ if(RELAIS_BUILD_TESTS)
     relais_add_compile_test(compile_heap_bytes_debug_readable
         tests/compile_fail/heap_bytes_debug_mode.cpp
         DEFINITIONS READABLE)
+    relais_add_compile_test(compile_heap_bytes_debug_rule
+        tests/compile_fail/heap_bytes_debug_mode.cpp
+        DEFINITIONS RULE)
+    relais_add_compile_test(compile_heap_bytes_old_abi_rule
+        tests/compile_fail/heap_bytes_old_abi_string.cpp
+        DEFINITIONS RULE)
     relais_add_compile_fail_test(compile_fail_heap_bytes_out_of_reach_bit_words
         tests/compile_fail/heap_bytes_out_of_reach.cpp
         "heapBytes: outside libstdc\\+\\+, a std::vector<bool>'s words are out of reach"
@@ -355,6 +361,25 @@ if(RELAIS_BUILD_TESTS)
         tests/compile_fail/heap_bytes_out_of_reach.cpp
         "heapBytes: outside libstdc\\+\\+, a std::deque's map and buffers are out of reach"
         DEFINITIONS DEQUE_BLOCKS)
+    foreach(held STRING WRAPPER FREES_NOTHING)
+        string(TOLOWER ${held} held_name)
+        relais_add_compile_fail_test(compile_fail_heap_bytes_second_rule_${held_name}
+            tests/compile_fail/heap_bytes_second_rule.cpp
+            "heapBytes: relais weighs this type itself"
+            DEFINITIONS ${held})
+    endforeach()
+    relais_add_compile_fail_test(compile_fail_heap_bytes_rule_signature
+        tests/compile_fail/heap_bytes_rule_signature.cpp
+        "heapBytes: a HeapBytes<T> specialization needs a const operator\\(\\)")
+    relais_add_compile_fail_test(compile_fail_heap_bytes_unread_beyond_table
+        tests/compile_fail/heap_bytes_unread_beyond_table.cpp
+        "BlockWeigher::unread: relais bounds the room of a block of up to 16 KiB")
+    # Mapping::dynamicSize, deprecated: its warning, made an error so that the
+    # file is compiled on every run.
+    relais_add_compile_fail_test(compile_fail_heap_bytes_dynamic_size
+        tests/compile_fail/heap_bytes_dynamic_size.cpp
+        "Mapping::dynamicSize is deprecated, and 5.0 removes it; specialize")
+    target_compile_options(compile_fail_heap_bytes_dynamic_size PRIVATE -Werror=deprecated-declarations)
     relais_add_compile_fail_test(compile_fail_weighed_function_lambda
         tests/compile_fail/weighed_function_lambda.cpp
         "heapBytes: no rule counts the heap this type owns")
@@ -397,6 +422,9 @@ if(RELAIS_BUILD_TESTS)
     # relais's headers as under a standard library other than libstdc++
     # (fixtures/OtherStandardLibrary.h). No database.
     relais_add_test(test_relais_heap_bytes_other_stdlib tests/relais/test_heap_bytes_other_stdlib.cpp LABELS "relais;gdsf")
+    # A mapping's dynamicSize, deprecated, still weighs its entity. No database.
+    relais_add_test(test_relais_dynamic_size tests/relais/test_dynamic_size.cpp LABELS "relais;gdsf")
+    target_compile_options(test_relais_dynamic_size PRIVATE -Wno-deprecated-declarations)
     # The warnings of the memory budget, from the process's policy: one test
     # case, run whole in a process of its own, with the budget's variable set
     # and not; with GDSF and without. No database.

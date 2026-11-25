@@ -256,15 +256,6 @@ public:
 
     [[nodiscard]] bool contains(const Key& key) const { return set_.contains(key); }
     [[nodiscard]] size_t size() const noexcept { return set_.size(); }
-
-    /// Its blocks and its keys count themselves, as they come and go: a holder
-    /// weighed by heapBytes adds nothing for them. A set that does not count
-    /// has no weight to give.
-    [[nodiscard]] size_t memoryUsage() const noexcept
-        requires CountsBytes
-    {
-        return sizeof(*this);
-    }
 };
 
 // =============================================================================
@@ -307,5 +298,19 @@ public:
 };
 
 }  // namespace jcailloux::relais::cache::detail
+
+namespace jcailloux::relais {
+
+/// A set that counts bytes: its blocks and its keys count themselves, as they
+/// come and go, so a holder weighed by heapBytes adds nothing for them. A set
+/// that does not count has no weight to give.
+template<typename Key, typename Hash>
+struct HeapBytes<cache::detail::LedgerSet<Key, Hash, true>> {
+    size_t operator()(const cache::detail::LedgerSet<Key, Hash, true>&, BlockWeigher&) const {
+        return 0;
+    }
+};
+
+}  // namespace jcailloux::relais
 
 #endif  // JCX_RELAIS_CACHE_L1_LEDGER_H

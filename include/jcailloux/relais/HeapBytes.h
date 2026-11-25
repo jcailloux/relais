@@ -27,6 +27,79 @@
 
 #include "jcailloux/relais/BlockBytes.h"
 
+namespace jcailloux::relais {
+
+namespace detail {
+template<typename T>
+size_t heapBytes(const T& v);
+}  // namespace detail
+
+/// What a type holds on the heap, for the L1's byte count (GDSF builds), when
+/// relais has no rule for it. Specialize it next to the type, visible wherever
+/// the type is cached (as std::hash), with a const call operator that weighs
+/// each block the value owns with the BlockWeigher it receives:
+///
+///     template<>
+///     struct jcailloux::relais::HeapBytes<lib::Buffer> {
+///         size_t operator()(const lib::Buffer& b, jcailloux::relais::BlockWeigher& w) const {
+///             return w.block(b.data(), b.capacity()) + w(b.label());
+///         }
+///     };
+///
+/// It returns the room the value's blocks take, beyond sizeof(T). It depends
+/// only on the value, which does not change while it is cached: the value
+/// weighs the same from its storing to its release. It allocates nothing.
+/// relais consults it before weighing a struct member by member, and refuses
+/// it for a type it weighs itself (detail::heap_bytes::weighed_by_relais):
+/// two rules for one type could disagree.
+///
+/// The primary template has no rule, and cannot be made.
+template<typename T>
+struct HeapBytes {
+    HeapBytes() = delete;
+};
+
+/// What a HeapBytes<T> specialization weighs its type's blocks with. Each
+/// block weighs the room the allocator gives it, its usable size and the
+/// header in front of it, as relais weighs its own: a rule written once holds
+/// under any allocator.
+class BlockWeigher {
+public:
+    /// The block at `p`, from malloc or operator new, for `requested` bytes:
+    /// read on the block itself. 0 for nullptr, no block. Where the platform
+    /// cannot report a block's size, it weighs `requested`.
+    [[nodiscard]] size_t block(const void* p, size_t requested) const noexcept {
+        if (p == nullptr) return 0;
+        // malloc(0) and operator new(0) return a block too: it is read.
+        return detail::blockBytes(std::max<size_t>(requested, 1), p);
+    }
+
+    /// A block of `Requested` bytes whose address is out of reach (inside
+    /// another library's type): the most room it may take, its class and
+    /// what the allocator may hand out beyond it (BlockSizes::mostBytes). A
+    /// block over 16 KiB has no class relais can bound: it does not compile.
+    template<size_t Requested>
+    [[nodiscard]] size_t unread() const noexcept {
+        if constexpr (Requested <= detail::BlockSizes::kTableLimit) {
+            return detail::mostBlockBytes<Requested>();
+        } else {
+            static_assert(Requested <= detail::BlockSizes::kTableLimit,
+                "BlockWeigher::unread: relais bounds the room of a block of up to 16 KiB; "
+                "weigh a larger one on its address, with block(p, requested)");
+            return 0;
+        }
+    }
+
+    /// What `member` holds on the heap, by relais's rules and the HeapBytes
+    /// specializations.
+    template<typename U>
+    [[nodiscard]] size_t operator()(const U& member) const {
+        return detail::heapBytes(member);
+    }
+};
+
+}  // namespace jcailloux::relais
+
 namespace jcailloux::relais::detail {
 
 // =============================================================================
@@ -44,6 +117,9 @@ namespace jcailloux::relais::detail {
 // tests check every rule against the blocks a copy of the value really holds,
 // and the bytes each rule requests against a hand count, so a change in any of
 // them shows up.
+//   - a type with a HeapBytes<T> specialization: what it returns, before any
+//     rule below. relais weighs its own types so (entities, list pages,
+//     predicates); a type relais weighs itself does not compile with one;
 //   - a type with a trivial destructor frees nothing, so it owns nothing: 0
 //     (arithmetic types, enums, string_view, chrono types, PODs);
 //   - std::string: nothing while the characters fit in the object (short
@@ -59,8 +135,6 @@ namespace jcailloux::relais::detail {
 //   - glz::raw_json: its string;
 //   - a struct: the sum over its members, through glaze's reflection (an
 //     aggregate, or a glz::meta object listing its data members);
-//   - a type with memoryUsage(), which reports sizeof plus its heap (entities,
-//     list pages): memoryUsage() - sizeof;
 //   - std::map, std::set (and multi), std::list, std::forward_list: one node
 //     block per element;
 //   - std::deque: its map, an array of buffer addresses, and its buffers,
@@ -71,7 +145,7 @@ namespace jcailloux::relais::detail {
 //     element, plus the bucket array, read on its block. Only libstdc++'s hash
 //     table shows where the array is, and only when its hasher and key
 //     equality hold no state, as the standard ones do: any other does not
-//     compile. A type that holds one reports its room through memoryUsage();
+//     compile;
 //   - std::unique_ptr<T> with its default deleter: the block `new T` made,
 //     sizeof(T) at the pointer, plus what T owns. A polymorphic T is refused:
 //     the object pointed to may be larger than T.
@@ -85,9 +159,8 @@ namespace jcailloux::relais::detail {
 // node too large or too aligned (hidden_nodes_bounded).
 // Any other type does not compile: a member is never silently counted as 0,
 // nor a container whose allocator already counts its blocks counted twice.
-
-template<typename T>
-size_t heapBytes(const T& v);
+// A type refused, or one that holds it, is weighed by a HeapBytes<T>
+// specialization.
 
 namespace heap_bytes {
 
@@ -373,54 +446,147 @@ inline constexpr bool members_are_fields = [] {
 template<typename>
 inline constexpr bool unsupported = false;
 
+// What heapBytes refuses, each named once: the refusals below and
+// weighed_by_relais read the same conditions.
+
+template<typename T>
+concept refuses_foreign_allocator = is_allocating_container<T> && !takes_from_malloc<T>;
+
+template<typename T>
+concept refuses_copy_on_write = is_spec<T, std::basic_string> && kCopyOnWriteStrings;
+
+template<typename T>
+concept refuses_hidden_bit_words = is_bit_vector<T> && !kBlocksAtHand;
+
+template<typename T>
+concept refuses_hidden_nodes =
+    is_linked_node_container<T> && !kBlocksAtHand && !hidden_nodes_bounded<T>;
+
+template<typename T>
+concept refuses_hidden_deque = is_spec<T, std::deque> && !kBlocksAtHand;
+
+template<typename T>
+concept refuses_hidden_buckets = is_hashed_node_container<T> && !kBucketArrayAtHand<T>;
+
+template<typename T>
+concept refuses_custom_deleter = is_spec<T, std::unique_ptr>
+    && !std::is_same_v<typename T::deleter_type, std::default_delete<typename T::element_type>>;
+
+template<typename T>
+concept refuses_polymorphic_pointee =
+    is_spec<T, std::unique_ptr> && std::is_polymorphic_v<typename T::element_type>;
+
+/// What heapBytes refuses. A container whose allocator counts its blocks is
+/// among them as a foreign one: that allocator is not std::allocator.
+template<typename T>
+concept relais_refuses = refuses_foreign_allocator<T>
+    || hidden_by_debug_mode<T> || refuses_copy_on_write<T> || refuses_hidden_bit_words<T>
+    || refuses_hidden_nodes<T> || refuses_hidden_deque<T> || refuses_hidden_buckets<T>
+    || refuses_custom_deleter<T> || refuses_polymorphic_pointee<T>;
+
+/// The standard types heapBytes has a rule for, refused or not.
+template<typename T>
+inline constexpr bool has_standard_rule =
+    is_allocating_container<T> || is_spec<T, glz::basic_raw_json> || is_std_array<T>
+    || is_spec<T, std::optional> || is_spec<T, std::variant> || is_spec<T, std::unique_ptr>
+    || is_spec<T, std::pair> || is_spec<T, std::tuple>;
+
+/// The types heapBytes weighs by a rule of its own: a type that frees
+/// nothing, and the standard types it does not refuse. A HeapBytes<T>
+/// specialization for one of them would be a second rule. A struct is not one
+/// of them: a specialization replaces its member by member count.
+template<typename T>
+concept weighed_by_relais = owns_nothing<T> || (has_standard_rule<T> && !relais_refuses<T>);
+
+/// Whether HeapBytes<T> is specialized: the primary template cannot be made.
+template<typename T>
+concept has_heap_bytes_rule = std::is_default_constructible_v<::jcailloux::relais::HeapBytes<T>>;
+
 }  // namespace heap_bytes
 
 template<typename T>
 size_t heapBytes(const T& v) {
     using namespace heap_bytes;
     using U = std::remove_cvref_t<T>;
+    using Rule = ::jcailloux::relais::HeapBytes<U>;
 
-    if constexpr (owns_nothing<U>) {
+    if constexpr (has_heap_bytes_rule<U>) {
+        if constexpr (weighed_by_relais<U>) {
+            static_assert(unsupported<U>,
+                "heapBytes: relais weighs this type itself (a standard container or "
+                "wrapper, or a type that frees nothing); a HeapBytes specialization for "
+                "it would be a second rule");
+            return 0;
+        } else if constexpr (!std::is_invocable_r_v<size_t, const Rule&, const U&,
+                                                     ::jcailloux::relais::BlockWeigher&>) {
+            static_assert(unsupported<U>,
+                "heapBytes: a HeapBytes<T> specialization needs a const operator() that "
+                "takes (const T&, BlockWeigher&) and returns the bytes as a size_t");
+            return 0;
+        } else {
+            ::jcailloux::relais::BlockWeigher weigher;
+            return static_cast<size_t>(Rule{}(v, weigher));
+        }
+    } else if constexpr (owns_nothing<U>) {
         return 0;
     } else if constexpr (counts_its_blocks<U>) {
         static_assert(unsupported<U>,
             "heapBytes: this container's allocator counts its blocks already");
         return 0;
-    } else if constexpr (is_allocating_container<U> && !takes_from_malloc<U>) {
+    } else if constexpr (refuses_foreign_allocator<U>) {
         static_assert(unsupported<U>,
             "heapBytes: this container's allocator is not std::allocator, so malloc may "
-            "not have made its blocks and cannot report their room; hold it in a type "
-            "whose memoryUsage() reports its room");
+            "not have made its blocks and cannot report their room; specialize "
+            "jcailloux::relais::HeapBytes for the type that holds it");
         return 0;
     } else if constexpr (hidden_by_debug_mode<U>) {
         static_assert(unsupported<U>,
             "heapBytes: libstdc++'s debug mode (_GLIBCXX_DEBUG) hides where this "
             "container's blocks are; build without it");
         return 0;
-    } else if constexpr (is_spec<U, std::basic_string> && kCopyOnWriteStrings) {
+    } else if constexpr (refuses_copy_on_write<U>) {
         static_assert(unsupported<U>,
             "heapBytes: under libstdc++'s old ABI (_GLIBCXX_USE_CXX11_ABI=0), a "
             "std::string's characters lie past a header inside its block, or in no block, "
             "where relais cannot read its room; build with the C++11 ABI");
         return 0;
-    } else if constexpr (is_bit_vector<U> && !kBlocksAtHand) {
+    } else if constexpr (refuses_hidden_bit_words<U>) {
         static_assert(unsupported<U>,
             "heapBytes: outside libstdc++, a std::vector<bool>'s words are out of reach, "
             "and their block may outgrow what relais can bound; hold the bits in a "
-            "std::vector<std::uint8_t>, or in a type whose memoryUsage() reports its room");
+            "std::vector<std::uint8_t>, or specialize jcailloux::relais::HeapBytes for the "
+            "type that holds them");
         return 0;
-    } else if constexpr (is_linked_node_container<U> && !kBlocksAtHand
-                         && !hidden_nodes_bounded<U>) {
+    } else if constexpr (refuses_hidden_nodes<U>) {
         static_assert(unsupported<U>,
             "heapBytes: outside libstdc++, this container's nodes are out of reach, and "
-            "too large or too aligned for relais to bound their room; hold it in a type "
-            "whose memoryUsage() reports its room");
+            "too large or too aligned for relais to bound their room; specialize "
+            "jcailloux::relais::HeapBytes for the type that holds it");
         return 0;
-    } else if constexpr (is_spec<U, std::deque> && !kBlocksAtHand) {
+    } else if constexpr (refuses_hidden_deque<U>) {
         static_assert(unsupported<U>,
             "heapBytes: outside libstdc++, a std::deque's map and buffers are out of reach, "
             "and its map keeps the size it grew to, which relais cannot bound; hold the "
-            "elements in a std::vector, or in a type whose memoryUsage() reports its room");
+            "elements in a std::vector, or specialize jcailloux::relais::HeapBytes for the "
+            "type that holds them");
+        return 0;
+    } else if constexpr (refuses_hidden_buckets<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: this hash container's bucket array is out of reach (a standard "
+            "library other than libstdc++, or a hasher or key equality that holds "
+            "state); specialize jcailloux::relais::HeapBytes for the type that holds it");
+        return 0;
+    } else if constexpr (refuses_custom_deleter<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: a std::unique_ptr counts only the block its default deleter frees; "
+            "specialize jcailloux::relais::HeapBytes for this pointer, or for the type that "
+            "holds it");
+        return 0;
+    } else if constexpr (refuses_polymorphic_pointee<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: a std::unique_ptr to a polymorphic type may hold a larger object; "
+            "specialize jcailloux::relais::HeapBytes for this pointer, or for the type that "
+            "holds it");
         return 0;
     } else if constexpr (is_spec<U, std::basic_string>) {
         // The characters are on the heap when they are not inside the object;
@@ -450,12 +616,8 @@ size_t heapBytes(const T& v) {
         if (v.valueless_by_exception()) return 0;
         return std::visit([](const auto& alt) { return heapBytes(alt); }, v);
     } else if constexpr (is_spec<U, std::unique_ptr>) {
-        using Pointee = typename U::element_type;
-        static_assert(std::is_same_v<typename U::deleter_type, std::default_delete<Pointee>>,
-            "heapBytes: a std::unique_ptr counts only the block its default deleter frees");
-        static_assert(!std::is_polymorphic_v<Pointee>,
-            "heapBytes: a std::unique_ptr to a polymorphic type may hold a larger object");
         // One block of sizeof(Pointee), from `new Pointee`: the pointer is its start.
+        using Pointee = typename U::element_type;
         return v ? blockBytes(sizeof(Pointee), v.get()) + heapBytes(*v) : 0;
     } else if constexpr (is_spec<U, std::pair>) {
         return heapBytes(v.first) + heapBytes(v.second);
@@ -464,10 +626,6 @@ size_t heapBytes(const T& v) {
     } else if constexpr (is_linked_node_container<U>) {
         return nodesHeapBytes<kNodeBytesOf<U, typename U::value_type>>(v);
     } else if constexpr (is_hashed_node_container<U>) {
-        static_assert(kBucketArrayAtHand<U>,
-            "heapBytes: this hash container's bucket array is out of reach (a standard "
-            "library other than libstdc++, or a hasher or key equality that holds "
-            "state); hold it in a type whose memoryUsage() reports its room");
         constexpr size_t node = kHashNodeBytes<typename U::value_type,
             kCachesHash<typename U::key_type, typename U::hasher>>;
         // The buckets are an array of bucket_count() pointers; a container with
@@ -475,8 +633,6 @@ size_t heapBytes(const T& v) {
         size_t buckets = v.bucket_count() > 1
             ? blockBytes(v.bucket_count() * sizeof(void*), bucketArray(v)) : 0;
         return buckets + nodesHeapBytes<node>(v);
-    } else if constexpr (requires { { v.memoryUsage() } -> std::convertible_to<size_t>; }) {
-        return v.memoryUsage() - sizeof(U);
     } else if constexpr (glz::glaze_object_t<U>) {
         static_assert(members_are_fields<U>,
             "heapBytes: a glz::meta object must list data members only");
@@ -491,7 +647,8 @@ size_t heapBytes(const T& v) {
         }(std::make_index_sequence<glz::tuple_size_v<decltype(members)>>{});
     } else {
         static_assert(unsupported<U>,
-            "heapBytes: no rule counts the heap this type owns");
+            "heapBytes: no rule counts the heap this type owns; specialize "
+            "jcailloux::relais::HeapBytes for it");
         return 0;
     }
 }

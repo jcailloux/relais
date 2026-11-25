@@ -166,13 +166,6 @@ struct ListCacheMetadataImpl : cache::detail::CacheMetadata<true, true> {
 
     ListCacheMetadataImpl(const ListCacheMetadataImpl&) = delete;
     ListCacheMetadataImpl& operator=(const ListCacheMetadataImpl&) = delete;
-
-    /// The bytes this metadata holds: the object, and the room of the blocks
-    /// its query owns (its copy of the cache key, its filter values and its
-    /// cursor), counted with the page's entry.
-    [[nodiscard]] size_t memoryUsage() const {
-        return sizeof(*this) + relais::detail::heapBytes(query);
-    }
 };
 
 // =============================================================================
@@ -756,5 +749,19 @@ private:
 };
 
 }  // namespace jcailloux::relais::list::detail
+
+namespace jcailloux::relais {
+
+/// A list page's metadata: the blocks its query owns (its copy of the cache
+/// key, its filter values and its cursor), counted with the page's entry.
+template<typename FilterSet, typename SortFieldEnum>
+struct HeapBytes<list::detail::ListCacheMetadataImpl<FilterSet, SortFieldEnum>> {
+    size_t operator()(const list::detail::ListCacheMetadataImpl<FilterSet, SortFieldEnum>& m,
+                      BlockWeigher& w) const {
+        return w(m.query);
+    }
+};
+
+}  // namespace jcailloux::relais
 
 #endif  // JCX_RELAIS_LIST_LISTCACHE_H

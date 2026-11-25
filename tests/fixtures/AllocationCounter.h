@@ -3,8 +3,10 @@
 
 // Replaces the global operator new and delete, to count what each thread
 // allocates and still holds: include in exactly one translation unit of a test
-// executable. The array, nothrow and sized forms come through these two; the
-// over-aligned ones are not counted.
+// executable. The array forms are replaced too, through these two: an
+// allocator preloaded with operators of its own (jemalloc, mimalloc) would
+// serve them otherwise. The nothrow and sized forms come through these two
+// under libstdc++'s own; the over-aligned ones are not counted.
 
 #include <algorithm>
 #include <cstddef>
@@ -101,5 +103,9 @@ void operator delete(void* p) noexcept {
 }
 
 void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 #endif  // JCX_RELAIS_TEST_ALLOCATION_COUNTER_H

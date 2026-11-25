@@ -208,6 +208,16 @@ TEST_CASE("Heap bytes, another standard library - a tree or list node weighs the
         auto [held, counted] = builtAndCounted([] { return std::make_unique<std::string>(kLong); });
         CHECK(counted == held);
     }
+
+    SECTION("[entry-bytes] what relais refuses here, a HeapBytes specialization may weigh") {
+        STATIC_REQUIRE(hb::weighed_by_relais<std::map<int64_t, std::string>>);
+        STATIC_REQUIRE(hb::weighed_by_relais<std::list<std::string>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::list<Overaligned>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::set<PastTheLimit>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::deque<int64_t>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::vector<bool>>);
+        STATIC_REQUIRE_FALSE(hb::weighed_by_relais<std::unordered_map<int64_t, int64_t>>);
+    }
 }
 
 TEST_CASE("Heap bytes, another standard library - the table's read says how a node is weighed",

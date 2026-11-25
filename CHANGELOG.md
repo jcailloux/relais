@@ -44,6 +44,14 @@
   The pass removes what a sweep removes: expired entries, pages a write has
   invalidated, and, in a GDSF build, entries scored below the eviction
   threshold. It does not empty the cache. Without L1, it does nothing.
+- **`HeapBytes<T>` weighs a type relais has no rule for** (GDSF builds). Its
+  specialization, visible wherever the type is cached, returns what a value
+  holds on the heap beyond `sizeof`, each block weighed by the `BlockWeigher`
+  it receives: `block(p, n)` reads the room of the block at `p`, `unread<N>()`
+  bounds a block of `N` bytes, up to 16 KiB, whose address is out of reach, and
+  `w(member)` weighs a member by relais's rules. relais consults it before
+  weighing a struct member by member, and refuses it for a type it weighs
+  itself.
 
 ### Changed
 
@@ -77,6 +85,9 @@
   documentation, it never emptied the cache. It keeps its signature until 5.0,
   which removes it. `sweepAll()` returns nothing: neither the count of entries
   removed, nor a way to wait for the pass.
+- **`Mapping::dynamicSize`**, a hand-written mapping's count of its entity's
+  heap: specialize `HeapBytes<T>` for the entity's struct. relais still adds
+  it to `memoryUsage()`, and warns of it at compile time; 5.0 removes it.
 
 ### Fixed
 
@@ -133,8 +144,8 @@
   strings of a `text[]`, so a heavy entity was kept before lighter ones. Every
   member now counts, at the room its blocks take (outside libstdc++, a tree or
   list node at the most room its block may take). A member whose room relais
-  can neither read nor bound no longer compiles; hold it in a type whose
-  `memoryUsage()` reports its size and the room of its heap. Such a member is:
+  can neither read nor bound no longer compiles; specialize `HeapBytes<T>`
+  for its type, or for the type that holds it. Such a member is:
   - a type relais has no rule for (`std::shared_ptr`, another library's
     container…);
   - a container whose allocator is not `std::allocator` (`std::pmr`, a pool);
