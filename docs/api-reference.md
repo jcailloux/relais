@@ -13,7 +13,7 @@ New to relais? Read [concepts.md](concepts.md) first for the mental model, then 
 ## Contents
 
 1. [Repository API](#repository-api) — every method on the final `Repo` (reads, writes, conditional writes, deletes/invalidation, list, maintenance, metrics) and its type aliases.
-2. [CacheConfig](#cacheconfig) — cache level, TTL, sizing, update strategy: all fields, presets, `consteval with_*()` modifiers, and the L1 memory budget.
+2. [CacheConfig](#cacheconfig) — cache level, TTL, sizing, update strategy: all fields, presets, `consteval with_*()` modifiers, the L1 memory budget, and `HeapBytes<T>`, which weighs a type relais has no rule for.
 3. [Invalidation descriptors](#invalidation-descriptors) — the four `Invalidate*` templates, resolver contracts, `InvalidationData`, `ListInvalidationTarget`, and wiring.
 4. [List and query API](#list-and-query-api) — `ListDescriptor`, filter operators, sort directions, the fluent builder, `ListQuery`/`ListQueryParams`/`TypedCursor`, HTTP parsers, and `FilterSet`.
 5. [Entity and concepts](#entity-and-concepts) — the `Entity<Struct, Mapping>` surface, partial-update factories, guards and ordering, and the full concept hierarchy (what each requires, what each enables).
@@ -315,6 +315,30 @@ The budget acts only when GDSF eviction is compiled in: CMake option `RELAIS_GDS
 | `size_t maxMemory() const` | The budget in force; `0` = no limit. |
 
 > **Gotcha — `l1_ttl = 0`.** With `l1_ttl = Duration{0}` (no time expiry), L1 entries are reclaimed *only* by GDSF eviction, which needs both `RELAIS_GDSF_ENABLED` and a budget in `RELAIS_L1_MAX_MEMORY`. Without both, an untimed L1 cache grows without bound.
+
+### `HeapBytes<T>` — weighing a type relais has no rule for
+
+`HeapBytes.h`, namespace `jcailloux::relais`. In a GDSF build, the L1 weighs each entry by the heap blocks its members own; a member of a type relais has no rule for does not compile until a specialization weighs it. Guide, with the types refused and an example: [caching.md › Weighing a type relais does not know](caching.md#weighing-a-type-relais-does-not-know).
+
+```cpp
+template<typename T> struct HeapBytes;   // the primary template: no rule
+
+template<>
+struct HeapBytes<T> {
+    size_t operator()(const T& value, BlockWeigher& w) const;
+};
+```
+- **returns**: the room `value`'s heap blocks take beyond `sizeof(T)`, each block weighed by `w`.
+- **requires**: a `const` call operator of this signature; the result depends only on `value`, and the call allocates nothing; the specialization is visible wherever `T` is weighed.
+- **semantics**: consulted before relais's own count of a struct (the generated mapping's, or glaze's reflection). A specialization for a type relais weighs itself (a string, a container or a wrapper it has a rule for, a type that frees nothing) is a `static_assert` error.
+
+`BlockWeigher` weighs the blocks a value owns, each at the room the allocator in use gives it:
+
+| Member | Semantics |
+|---|---|
+| `size_t block(const void* p, size_t requested) const noexcept` | The block at `p`, allocated by `malloc` or `operator new` for `requested` bytes, read on itself. `0` for `nullptr`. |
+| `template<size_t N> size_t unread() const noexcept` | A block of `N` bytes whose address is out of reach: the most room it may take. `N` over 16 KiB is a `static_assert` error. |
+| `template<typename U> size_t operator()(const U& x) const` | What `x` owns, by relais's rules and the `HeapBytes` specializations. |
 
 → Guide: [caching.md](caching.md)
 
@@ -718,7 +742,7 @@ The public surface (namespace `jcailloux::relais`):
 | `fromJson()` | `static std::optional<Entity> fromJson(std::string_view)` | `nullopt` on empty/parse error. |
 | `binary()` | `std::vector<uint8_t> binary() const` | On-demand Glaze BEVE. Empty vector on write error. |
 | `fromBinary()` | `static std::optional<Entity> fromBinary(std::span<const uint8_t>)` | `nullopt` on empty/parse error. |
-| `memoryUsage()` | `size_t memoryUsage() const` | `sizeof(*this)` plus the room the members' heap blocks take at the allocator (`Mapping::heapBytes`), `json_field` members included: each block's usable size and the header in front of it. Feeds GDSF byte accounting. |
+| `memoryUsage()` | `size_t memoryUsage() const` | `sizeof(*this)` plus the room its members' heap blocks take at the allocator, `json_field` members included: what the L1 weighs the entity at, in a GDSF build ([what it counts](caching.md#what-the-budget-counts)). A [`HeapBytes<Struct>`](#heapbytest--weighing-a-type-relais-has-no-rule-for) specialization takes the place of the member-by-member count. A hand-written mapping's `dynamicSize(s)`, as in 4.0, is still added in its place: **deprecated**, removed in 5.0. |
 | `Field` | `using Field = TraitsType::Field` | The field enum used as the NTTP `F` in partial updates. |
 | `MappingType` | `using MappingType = Mapping` | Exposed for concept detection (`HasListDescriptor`, `HasFilterSet`, `HasPartitionHint`). |
 | `TraitsType` | `using TraitsType = Mapping::TraitsType` | Field metadata (`FieldInfo<F>`). |

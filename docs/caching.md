@@ -98,14 +98,23 @@ block of 200 bytes takes 208 under glibc, 224 under jemalloc. relais counts:
 - what the cache keeps beside its entries: the modifications tracked for list
   pages, and the bookkeeping of the reads and writes in flight.
 
-This needs an allocator that reports the room of its blocks. One that reports
-only the bytes each block requests leaves each block counted at them, below
-its room, and the L1 can then hold more than its budget. musl's malloc does: a
-block of 16 bytes is counted 16 and takes 32. So does mimalloc built in secure
-mode, the only build Alpine ships. relais logs a warning when a budget is set
-under such an allocator, or on a platform that reports no block's size. On
-Alpine, use jemalloc or a mimalloc built by default, or leave memory to spare
-beyond the budget.
+An entry weighs its entity and every block the entity's members own, through
+nested structs and `json_field` members. relais has a rule for:
+
+- `std::string` and `glz::raw_json`: the characters, unless they fit in the
+  object;
+- `std::vector` and `std::deque`: their arrays;
+- `std::map`, `std::set`, `std::list`, `std::forward_list`,
+  `std::unordered_map` and `std::unordered_set` (and multi): a node per
+  element, and a hash container's bucket array;
+- `std::unique_ptr`: the object it points to;
+- `std::optional`, `std::variant`, `std::pair`, `std::tuple`, `std::array`
+  and a struct: what their elements or members own;
+
+and adds what each element owns. A type that frees nothing (a number, an
+enum, `std::string_view`, a struct of them) owns no block. A member of any
+other type does not compile in a GDSF build: see
+[Weighing a type relais does not know](#weighing-a-type-relais-does-not-know).
 
 A miss read by `find()` that would take the L1 over the budget is served
 without being cached, and while the L1 holds more than the budget, the
@@ -114,6 +123,27 @@ sweeps follow the reads from the database, one every few hundred entries read:
 what `findMany()`, list pages and writes store in between can take the L1 over
 the budget until the next sweeps. The budget is the level eviction holds the L1
 at, not a limit on each allocation.
+
+#### How exact the count is
+
+relais reads the room of each block from the allocator
+(`malloc_usable_size` on Linux), and bounds a block the standard library hides
+from it. How close the count comes depends on the standard library and the
+allocator:
+
+| Configuration | Count | For the budget |
+|---|---|---|
+| libstdc++ (GCC's, and clang's by default on Linux) with glibc's malloc, jemalloc, mimalloc or tcmalloc | **Exact**: each block's room, read on it | The L1 is held at its budget. The tests run under each of these allocators. |
+| Another standard library (libc++, MSVC's) | **At most**: a node of a `std::map`, `std::set`, `std::list` or `std::forward_list`, which the library hides, counts the most room its block may take | The L1 is held a little under its budget: up to 16 bytes per such node. |
+| musl's malloc (Alpine), or mimalloc built in secure or debug mode (Alpine's only build) | **Under**: each block at the bytes it requests, 50 to 99 % of its room (16 bytes counted for 32) | The L1 can hold more than its budget. relais logs a warning when a budget is set. |
+| A platform that does not report a block's size | **Under**: each block at the bytes it requests | The same warning. |
+
+On Alpine, use jemalloc or a mimalloc built by default, or leave memory to
+spare beyond the budget. Under ASan or TSan, each block counts the bytes it
+requests, without a warning: a sanitizer build is for tests, not for sizing a
+budget. On macOS and Windows, relais bounds the hidden nodes as under libc++,
+but Apple's and Microsoft's allocators are not verified: the bound is not
+guaranteed there.
 
 #### Sizing the budget
 
@@ -139,6 +169,88 @@ budget ≈ 0.95 × (process memory cap − memory the process uses besides the c
 Then check it once under the real load: at steady state, the process's memory
 (its cgroup's `memory.current`) should stay under the cap, with room for the
 bytes stored between two sweeps.
+
+#### Weighing a type relais does not know
+
+A member whose blocks relais can neither read nor bound does not compile in a
+GDSF build: counted as nothing, its entry would pass for lighter than it is,
+and the L1 would hold more than its budget. The error names the type and what
+to do. Such a member is:
+
+- a type relais has no rule for: `std::shared_ptr`, another library's
+  container, a class of yours that owns memory;
+- a container whose allocator is not `std::allocator` (`std::pmr`, a pool):
+  malloc may not have made its blocks;
+- a `std::unique_ptr` with a deleter of its own, or to a polymorphic type;
+- a `std::unordered_map` or `std::unordered_set` (and multi) whose hasher or
+  key equality holds state;
+- a struct with a member, after the first, that has no default constructor:
+  glaze's reflection sees none of its members. Listing them in a `glz::meta`
+  is enough;
+- outside libstdc++, a block the library hides and relais cannot bound: those
+  of a `std::unordered_map` or `std::unordered_set`, a `std::deque` or a
+  `std::vector<bool>`, and a node over 16 KiB or aligned beyond
+  `operator new`'s default.
+
+For each, specialize `HeapBytes<T>` for the type, or for a type that holds it.
+Two build modes of libstdc++ hide blocks relais reads otherwise: its debug
+mode (`_GLIBCXX_DEBUG`), for the node containers, `std::deque` and
+`std::vector<bool>`, and its old ABI (`_GLIBCXX_USE_CXX11_ABI=0`), for
+`std::string`. Build without them.
+
+A `HeapBytes<T>` specialization says which blocks a value of `T` owns, and
+relais weighs each one at the room the allocator in use gives it. Declare it
+next to `T`, in a header included wherever `T` is cached, as you would a
+`std::hash`:
+
+```cpp
+#include <jcailloux/relais/HeapBytes.h>
+
+namespace lib {
+// Another library's type: one block of capacity() bytes, and a label.
+class Buffer {
+public:
+    const char* data() const;
+    size_t capacity() const;
+    const std::string& label() const;
+    // ...
+};
+}
+
+template<>
+struct jcailloux::relais::HeapBytes<lib::Buffer> {
+    size_t operator()(const lib::Buffer& b, BlockWeigher& w) const {
+        return w.block(b.data(), b.capacity())   // its block, read on itself
+             + w(b.label());                     // what a member owns, by relais's rules
+    }
+};
+```
+
+The `BlockWeigher` weighs a block three ways:
+
+| Call | Weighs | For |
+|---|---|---|
+| `w.block(p, n)` | The block at `p`, allocated by `malloc` or `operator new` for `n` bytes, read on itself: exact. `0` when `p` is null. | A block whose address the type gives. |
+| `w.unread<N>()` | A block of `N` bytes: the most room it may take, its size class and what the allocator may hand out beyond it. Over 16 KiB, `N` does not compile. | A block the type hides, of a size known at compile time. |
+| `w(x)` | What `x` owns, by relais's rules and the `HeapBytes` specializations. | A member, an element, a value the type points to. |
+
+A rule:
+
+- returns the room the value's blocks take, beyond `sizeof(T)`: the object
+  itself is counted where it lives;
+- depends only on the value, and allocates nothing: a cached value does not
+  change, and weighs the same from its storing to its release;
+- is the same in every translation unit that weighs `T`.
+
+relais consults it before its own count of a struct, member by member: a
+specialization for an entity's struct takes the place of the count the
+generator emits. It refuses one for a type it weighs itself (a string, a
+container or a wrapper it has a rule for, a type that frees nothing): two
+rules for one type could disagree.
+
+relais cannot check a rule: a block it leaves out puts the count under, and
+the L1 over its budget. A block several values share, a `std::shared_ptr`'s,
+is counted in each: the L1 then holds less than its budget, never more.
 
 ## Presets
 

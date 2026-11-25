@@ -50,8 +50,8 @@
   it receives: `block(p, n)` reads the room of the block at `p`, `unread<N>()`
   bounds a block of `N` bytes, up to 16 KiB, whose address is out of reach, and
   `w(member)` weighs a member by relais's rules. relais consults it before
-  weighing a struct member by member, and refuses it for a type it weighs
-  itself.
+  weighing a struct member by member, generated entities included, and
+  refuses it for a type it weighs itself. See `docs/caching.md`.
 
 ### Changed
 
@@ -144,8 +144,9 @@
   strings of a `text[]`, so a heavy entity was kept before lighter ones. Every
   member now counts, at the room its blocks take (outside libstdc++, a tree or
   list node at the most room its block may take). A member whose room relais
-  can neither read nor bound no longer compiles; specialize `HeapBytes<T>`
-  for its type, or for the type that holds it. Such a member is:
+  can neither read nor bound no longer compiles in a GDSF build; specialize
+  `HeapBytes<T>` for its type, or for the type that holds it. Such a member
+  is:
   - a type relais has no rule for (`std::shared_ptr`, another library's
     container…);
   - a struct whose members glaze's reflection does not see: one with a member,

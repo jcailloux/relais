@@ -51,6 +51,13 @@ Above the struct, the comment must begin with `@relais`:
 `// users — @relais table=users` is not an annotation. A note goes on its own
 comment line, above the `// @relais` lines.
 
+> **A GDSF build weighs every member.** relais knows the blocks of the
+> standard strings and containers, `std::optional`, `std::unique_ptr` and
+> nested structs; a member of a type it has no rule for (`std::shared_ptr`,
+> another library's container) does not compile there until a `HeapBytes`
+> specialization weighs it. See
+> [caching.md › Weighing a type relais does not know](caching.md#weighing-a-type-relais-does-not-know).
+
 ## 2. Run the generator
 
 ```bash
@@ -307,7 +314,10 @@ For each entity the generator produces, inside `entity::generated`:
   zero-copy serialization, `TraitsType` (the `Field` enum + `FieldInfo` for
   `patch`), a `{Field}Codec` per mapped enum field (the DB↔enum mapping,
   used by rows, writes, filters and sorts), and `heapBytes`, the room the
-  members' heap blocks take at the allocator, for the L1 byte count.
+  members' heap blocks take at the allocator, member by member: what a GDSF
+  build weighs the entity at, unless a `HeapBytes` specialization of the
+  struct takes its place (see
+  [caching.md › Weighing a type relais does not know](caching.md#weighing-a-type-relais-does-not-know)).
 - **`{Class}Entity`** — the `Entity<Struct, Mapping>` alias (public API type).
 - **Assigned-PK entities (PK not `db_managed`, ≥1 non-PK column)** — `SQL::upsert`
   (`INSERT … ON CONFLICT (pk) DO UPDATE SET …=EXCLUDED.… RETURNING …`) and

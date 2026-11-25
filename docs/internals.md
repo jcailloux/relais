@@ -324,6 +324,20 @@ retire lists, and what the L1 keeps beside its entries, whose containers count
 their own blocks (`LedgerAllocator`). A retired block stays counted until the
 epoch frees it. Nothing queries the allocator.
 
+A value's blocks are named by `detail::heapBytes` (`HeapBytes.h`): its
+`HeapBytes<T>` specialization first, then one rule per standard type that owns
+blocks, and a struct member by member (the generated `Mapping::heapBytes`, a
+template, never compiled when a specialization of the struct takes its place;
+or glaze's reflection). Each block is read on itself where its address is at
+hand: under libstdc++, an iterator gives a tree or list node, and the start of
+a `std::deque` or of a hash table holds the address of its map or bucket
+array. Under another standard library, a hidden node weighs the most room its
+block may take (`BlockSizes::mostBytes`). A block that can be neither read nor
+bounded, and a type without a rule, are `static_assert` errors. `BlockSizes`
+(`BlockBytes.h`) reads the allocator's size classes once, up to 16 KiB, with
+whether it keeps a size word in front of each block (glibc) and whether it
+reports a block's room or only its request (musl), for the warning.
+
 The ledger keeps one counter per thread, on its own cache line and written by
 that thread only: a relaxed load and store, about a nanosecond. `sum()` walks
 them. `GDSFPolicy::refreshHeldBytes()` reads the sum at the start and end of
@@ -982,7 +996,7 @@ class Entity : public Struct {
     auto key() const { return Mapping::key(*this); }
     static std::optional<Entity> fromRow(const io::PgResult::Row&);   // -> Mapping
     static io::PgParams toInsertParams(const Entity&);                // -> Mapping
-    size_t memoryUsage() const;                  // struct + Mapping::heapBytes
+    size_t memoryUsage() const;                  // sizeof + detail::heapBytes(*this)
 
     // On-demand serialization — allocates each call, returns BY VALUE:
     std::vector<uint8_t> binary() const;         // glz::write_beve
@@ -1134,7 +1148,7 @@ jcailloux::relais::                       # Repo, Entity<Struct, Mapping>, entit
                                           # InvalidateListVia, InvalidateOn, ListInvalidationTarget,
                                           # Outcome, spawnOn, PgProvider, attach, attachHere,
                                           # AttachConfig, AttachError, Attachment, attachDrogon,
-                                          # FdAttachment, async
+                                          # FdAttachment, async, HeapBytes, BlockWeigher
 jcailloux::relais::detail::               # PgRepo, LocalRepo, ListMixin, InvalidationMixin,
                                           # RecheckGuard, propagateCreate/Update/Delete, type traits,
                                           # LoopBinding, heapBytes(), blockBytes(),
