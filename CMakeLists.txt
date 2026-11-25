@@ -473,10 +473,11 @@ if(RELAIS_BUILD_TESTS)
     add_test(NAME test_relais_exit_during_sweep COMMAND test_relais_exit_during_sweep)
     set_tests_properties(test_relais_exit_during_sweep PROPERTIES LABELS "relais;maintenance")
     # An entry's weight is read from the allocator in use: the tests that check
-    # it run again under jemalloc and mimalloc, preloaded, when installed. Not
-    # in a sanitizer build, whose runtime must be the first library loaded.
+    # it run again under jemalloc, mimalloc and tcmalloc (gperftools'),
+    # preloaded, when installed. Not in a sanitizer build, whose runtime must
+    # be the first library loaded.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-        foreach(allocator jemalloc mimalloc)
+        foreach(allocator jemalloc mimalloc tcmalloc)
             find_library(RELAIS_${allocator}_LIBRARY NAMES ${allocator})
             if(RELAIS_${allocator}_LIBRARY)
                 set(preload "LD_PRELOAD=${RELAIS_${allocator}_LIBRARY};RELAIS_TEST_ALLOCATOR=${allocator}")

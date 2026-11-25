@@ -2529,13 +2529,16 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
     using relais_test::mappedBlockHeader;
 
     SECTION("[block-bytes] the malloc in use is the one the test's registration names") {
+        // Each exports a function of its own; glibc's malloc none of them.
         bool jemalloc = dlsym(RTLD_DEFAULT, "mallctl") != nullptr;
         bool mimalloc = dlsym(RTLD_DEFAULT, "mi_version") != nullptr;
+        bool tcmalloc = dlsym(RTLD_DEFAULT, "tc_version") != nullptr;
         switch (testMalloc()) {
-            case TestMalloc::Glibc:     CHECK_FALSE(jemalloc); CHECK_FALSE(mimalloc); break;
-            case TestMalloc::Jemalloc:  CHECK(jemalloc);       CHECK_FALSE(mimalloc); break;
-            case TestMalloc::Mimalloc:  CHECK_FALSE(jemalloc); CHECK(mimalloc);       break;
-            case TestMalloc::Sanitizer: SUCCEED("the sanitizer's own malloc");        break;
+            case TestMalloc::Glibc:     CHECK_FALSE(jemalloc); CHECK_FALSE(mimalloc); CHECK_FALSE(tcmalloc); break;
+            case TestMalloc::Jemalloc:  CHECK(jemalloc);       CHECK_FALSE(mimalloc); CHECK_FALSE(tcmalloc); break;
+            case TestMalloc::Mimalloc:  CHECK_FALSE(jemalloc); CHECK(mimalloc);       CHECK_FALSE(tcmalloc); break;
+            case TestMalloc::Tcmalloc:  CHECK_FALSE(jemalloc); CHECK_FALSE(mimalloc); CHECK(tcmalloc);       break;
+            case TestMalloc::Sanitizer: SUCCEED("the sanitizer's own malloc");                               break;
         }
     }
 
@@ -2591,6 +2594,7 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
                 break;
             case TestMalloc::Jemalloc:
             case TestMalloc::Mimalloc:
+            case TestMalloc::Tcmalloc:
                 // Classes on multiples of 8, the metadata out of the block.
                 CHECK_FALSE(sizes.hasSizeWord());
                 CHECK(sizes.granularity() == 8);

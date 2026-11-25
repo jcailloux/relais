@@ -4,9 +4,10 @@
 // Replaces the global operator new and delete, to count what each thread
 // allocates and still holds: include in exactly one translation unit of a test
 // executable. The array forms are replaced too, through these two: an
-// allocator preloaded with operators of its own (jemalloc, mimalloc) would
-// serve them otherwise. The nothrow and sized forms come through these two
-// under libstdc++'s own; the over-aligned ones are not counted.
+// allocator preloaded with operators of its own (jemalloc, mimalloc,
+// tcmalloc) would serve them otherwise. The nothrow and sized forms come
+// through these two under libstdc++'s own; the over-aligned ones are not
+// counted.
 
 #include <algorithm>
 #include <cstddef>

@@ -96,9 +96,9 @@ public:
     }
 
     /// The block shrunk to each request: four times the largest request the
-    /// table holds, so that mimalloc, which keeps a block shrunk to half its
-    /// size or more, moves it; under glibc's lowest mmap threshold (128 KiB),
-    /// so taken from the heap.
+    /// table holds, so that mimalloc and tcmalloc, which keep a block shrunk
+    /// to half its size or more, move it; under glibc's lowest mmap threshold
+    /// (128 KiB), so taken from the heap.
     static constexpr size_t kShrunkFrom = 64 * 1024;
 
     /// What the allocator reports of a block, as the table reads it.
@@ -125,8 +125,9 @@ public:
         // request from a free block of a larger class, whole, when none of
         // its class is free and the rest would be too small to split. The
         // shrunk block is cut to the class whatever the free blocks: glibc
-        // splits the rest off, jemalloc and mimalloc move it to a block of
-        // its class. No block of a request is ever smaller than its class.
+        // splits the rest off, jemalloc, mimalloc and tcmalloc move it to a
+        // block of its class. No block of a request is ever smaller than its
+        // class.
         auto classOf = [&](size_t n) -> size_t {
             std::array<void*, 4> blocks{};
             size_t least = SIZE_MAX;
@@ -216,8 +217,8 @@ public:
     /// serves a request from a free block of a larger class, whole, when the
     /// rest would be smaller than its least block: its blocks span multiples
     /// of 16 bytes, the least 32, so the rest is then 16 (kMostOverClass). An
-    /// allocator that keeps its metadata out of the block (jemalloc, mimalloc)
-    /// takes each block from its class: no more.
+    /// allocator that keeps its metadata out of the block (jemalloc, mimalloc,
+    /// tcmalloc) takes each block from its class: no more.
     [[nodiscard]] size_t mostBytes(size_t n) const noexcept {
         if (n == 0) return 0;
         return bytes(n) + (size_word_ ? kMostOverClass : 0);
@@ -235,7 +236,8 @@ public:
     /// other 8 bytes are the size word. A block it maps on its own (glibc,
     /// beyond its mmap threshold) carries two words in front, and a usable size
     /// of 0 modulo 16. An allocator that keeps its metadata out of the block
-    /// (jemalloc, mimalloc) has small classes of 0 modulo 16 too: no header.
+    /// (jemalloc, mimalloc, tcmalloc) has small classes of 0 modulo 16 too: no
+    /// header.
     [[nodiscard]] size_t headerOf(size_t usable) const noexcept {
         if (!size_word_) return 0;
         return usable % 16 == kWord ? kWord : 2 * kWord;
@@ -330,8 +332,8 @@ inline constexpr bool kSanitizerMalloc = false;
             return "relais: this allocator reports the bytes each block requests, not the room the "
                    "block takes (musl's malloc, mimalloc built in secure or debug mode); the L1 "
                    "weighs its blocks below their room, and may hold more than its memory budget. "
-                   "Use glibc's malloc, jemalloc or mimalloc in its default build, or leave memory "
-                   "to spare beyond the budget";
+                   "Use glibc's malloc, jemalloc, tcmalloc or mimalloc in its default build, or "
+                   "leave memory to spare beyond the budget";
         case BlockSizes::Reports::Nothing:
             return "relais: this platform does not report the room a block takes; the L1 weighs "
                    "each block at the bytes it requests, below its room, and may hold more than "
