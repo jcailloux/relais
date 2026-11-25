@@ -113,6 +113,9 @@ public:
 
     CacheTier() {
         runtime::detail::RuntimeThread::ensureStarted();
+        // The first L1 built tells whether the build and the budget go
+        // together: GDSF holds the L1 at the budget.
+        GDSFPolicy::instance().warnOfUnpairedBudget();
         // The allocator's size classes are read before the first entry is
         // weighed: no request pays for the read.
         if constexpr (kHasGDSF) (void)relais::detail::BlockSizes::process();

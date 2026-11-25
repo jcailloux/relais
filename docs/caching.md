@@ -58,9 +58,12 @@ written once and never read again lingers until one of them reaches it.
 **2. Memory budget + GDSF (`RELAIS_L1_MAX_MEMORY`) — compile-time opt-in.**
 Size-aware GDSF eviction (score = frequency × cost ÷ entry size) and the
 `RELAIS_L1_MAX_MEMORY` budget are **off unless you build with
-`-DRELAIS_GDSF_ENABLED=1`** (the CMake option defaults `OFF`). In a default build
-the budget env var is read but never consulted, and GDSF never admits, scores or
-evicts: TTL is the only bound.
+`-DRELAIS_GDSF_ENABLED=1`** (the CMake option defaults `OFF`). The two go
+together: GDSF is what holds the L1 at the budget, and the budget is what GDSF
+evicts for. In a default build the budget is never consulted, and GDSF never
+admits, scores or evicts: TTL is the only bound. relais logs a warning, as the
+first repository with an L1 is used, when a budget is set in a build without
+GDSF, or when a GDSF build has no budget.
 
 ```bash
 RELAIS_L1_MAX_MEMORY=536870912   # 512 MiB (GDSF builds only); unset/0/invalid = unlimited
@@ -68,12 +71,13 @@ RELAIS_L1_MAX_MEMORY=536870912   # 512 MiB (GDSF builds only); unset/0/invalid =
 
 The footgun, by build mode:
 
-| Build | `l1_ttl` | L1 memory |
-|---|---|---|
-| default (no GDSF) | `> 0` | Bounded by TTL + access pattern (lazy expiry on lookup; cold entries linger) |
-| default (no GDSF) | **`0`** | **Unbounded — nothing evicts, nothing expires** ⚠️ (the budget does nothing) |
-| `-DRELAIS_GDSF_ENABLED=1` | `> 0` | Held at the budget by GDSF eviction; TTL trims staleness on top |
-| `-DRELAIS_GDSF_ENABLED=1` | `0` | Held at the budget by GDSF eviction only |
+| Build | Budget | `l1_ttl` | L1 memory |
+|---|---|---|---|
+| default (no GDSF) | — | `> 0` | Bounded by TTL + access pattern (lazy expiry on lookup; cold entries linger) |
+| default (no GDSF) | — | **`0`** | **Unbounded — nothing evicts, nothing expires** ⚠️ (a budget does nothing) |
+| `-DRELAIS_GDSF_ENABLED=1` | set | `> 0` | Held at the budget by GDSF eviction; TTL trims staleness on top |
+| `-DRELAIS_GDSF_ENABLED=1` | set | `0` | Held at the budget by GDSF eviction only |
+| `-DRELAIS_GDSF_ENABLED=1` | **unset** | any | As in a default build: nothing is evicted by score, TTL is the only bound, none at `0` ⚠️ |
 
 So in a **default build**, keep `l1_ttl > 0` — it is the only thing bounding L1.
 To bound L1 by *memory*, build with `-DRELAIS_GDSF_ENABLED=1` and set

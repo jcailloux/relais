@@ -118,11 +118,16 @@
   glibc and jemalloc, it read nothing and never evicted; elsewhere, memory
   outside the cache counted against it, and could make the sweep evict the
   whole cache. It now counts the bytes the L1 holds, under any allocator: each
-  block at the room the allocator reports for it. An allocator that reports only the bytes each block
-  requests, not its size class (musl's malloc, mimalloc built in secure mode),
-  leaves each block counted below the room it takes: relais then logs a warning
-  as a budget is set. **Review its value**: a budget sized for the process now goes to
-  the cache alone. `docs/caching.md` says what it counts and how to size it.
+  block at the room the allocator reports for it. An allocator that reports
+  only the bytes each block requests, not its size class (musl's malloc,
+  mimalloc built in secure mode), leaves each block counted below the room it
+  takes: relais then logs a warning as a budget is set. **Review its value**: a
+  budget sized for the process now goes to the cache alone. `docs/caching.md`
+  says what it counts and how to size it.
+- **A memory budget without GDSF, or GDSF without a budget, went unnoticed.**
+  The budget did nothing in a build without GDSF; a GDSF build without one
+  evicted no entry by its score. relais now logs a warning as the first
+  repository with an L1 is used.
 - **GDSF weighed some entities as lighter than they are.** Their size, which
   `Entity::memoryUsage()` reports, left out `json_field` members and the
   strings of a `text[]`, so a heavy entity was kept before lighter ones. Every

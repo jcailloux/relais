@@ -232,6 +232,26 @@ struct RepoRegistryEntry {
     const char* name;                 // compile-time repo name (for logging)
 };
 
+/// What the first L1 built warns of when the build and the memory budget do
+/// not go together: GDSF eviction is what holds the L1 at its budget, and the
+/// budget is what GDSF evicts for. A budget without GDSF holds nothing; GDSF
+/// without a budget evicts no entry by its score, and weighs each for nothing.
+/// Empty when they go together.
+[[nodiscard]] inline std::string_view budgetPairingWarning(bool gdsf, size_t budget) noexcept {
+    if (gdsf && budget == 0) {
+        return "relais: this build has GDSF (RELAIS_GDSF_ENABLED) but no memory budget: no L1 "
+               "entry is evicted by its score, and each is weighed for nothing. Set "
+               "RELAIS_L1_MAX_MEMORY, or call GDSFPolicy::configure() with a max_memory before "
+               "the first repository is used";
+    }
+    if (!gdsf && budget > 0) {
+        return "relais: a memory budget is set (RELAIS_L1_MAX_MEMORY or GDSFPolicy::configure()), "
+               "but this build has no GDSF: nothing holds the L1 at it. Build with "
+               "-DRELAIS_GDSF_ENABLED=1, or bound the L1 with l1_ttl alone";
+    }
+    return {};
+}
+
 }  // namespace detail
 
 // =========================================================================
@@ -289,6 +309,16 @@ public:
     /// Runtime L1 memory budget (bytes). Read once from RELAIS_L1_MAX_MEMORY env
     /// var at construction, overridable via configure(). Returns 0 if unset (no limit).
     size_t maxMemory() const { return max_memory_; }
+
+    /// Warns, once, when the build and the budget do not go together
+    /// (detail::budgetPairingWarning). Called as each L1 is built: configure()
+    /// comes before the first repository is used, so the budget is known by
+    /// then. Not on any request's path.
+    void warnOfUnpairedBudget() {
+        if (unpaired_warned_.exchange(true, std::memory_order_relaxed)) return;
+        const std::string_view why = detail::budgetPairingWarning(enabled, max_memory_);
+        if (!why.empty()) RELAIS_LOG_WARN << why;
+    }
 
     /// True when the bytes the L1 caches (+ extra) would exceed the budget:
     /// cached + admitted_since_refresh + extra ≥ budget. The cached bytes are
@@ -789,6 +819,8 @@ private:
     size_t max_memory_;
     // Set as the first budget is: warnOfUndercount has run.
     std::atomic<bool> undercount_warned_{false};
+    // Set as the first L1 is built: warnOfUnpairedBudget has run.
+    std::atomic<bool> unpaired_warned_{false};
 
     // Repo registry (reader-writer lock: enroll=write, threshold/sweep=read)
     mutable std::shared_mutex registry_mutex_;

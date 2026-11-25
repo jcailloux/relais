@@ -13,6 +13,7 @@
 #include <drogon/drogon.h>
 
 #include <jcailloux/relais/Log.h>
+#include <jcailloux/relais/cache/GDSFPolicy.h>
 #include <jcailloux/relais/PgProvider.h>
 #include <jcailloux/relais/integration/drogon.h>
 #include <jcailloux/relais/io/pg/PgError.h>
@@ -41,6 +42,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -79,6 +81,11 @@ std::vector<std::string> warnings;
 
 void recordWarning(jcailloux::relais::log::Level level, const char* msg, size_t len) {
     if (level == jcailloux::relais::log::Level::Debug) return;
+    // Whether the build's GDSF and budget go together is not this test's
+    // affair: a GDSF build runs it without a budget.
+    namespace cd = jcailloux::relais::cache::detail;
+    const std::string_view text(msg, len);
+    if (text == cd::budgetPairingWarning(true, 0) || text == cd::budgetPairingWarning(false, 1)) return;
     std::lock_guard lock(warnings_mutex);
     warnings.emplace_back(msg, len);
 }

@@ -303,9 +303,9 @@ Each preset is an `inline constexpr CacheConfig`. Fields not listed take the str
 
 ### Environment: `RELAIS_L1_MAX_MEMORY`
 
-The L1 memory budget (in **bytes**) is read **once**, at first construction of the process-wide `GDSFPolicy`, from the `RELAIS_L1_MAX_MEMORY` environment variable. A positive integer sets the budget; unset or non-positive means **no limit** (`maxMemory() == 0`). It bounds the bytes the L1 holds, as relais counts them whatever the allocator: entries and list pages at the room their blocks take, until they are freed, the hash table with the nodes of its keys, and what the cache keeps beside its entries. It bounds nothing else in the process. A miss read by `find()` that would take the L1 over the budget is not cached, and while the L1 holds more, the maintenance sweeps evict the lowest-scored entries. What it counts and how to size it: [caching.md › What the budget counts](caching.md#what-the-budget-counts).
+The L1 memory budget (in **bytes**) is read **once**, at first construction of the process-wide `GDSFPolicy`, from the `RELAIS_L1_MAX_MEMORY` environment variable. A positive integer sets the budget; unset or non-positive means **no limit** (`maxMemory() == 0`). It bounds the bytes the L1 holds, as relais counts them, each block at the room the allocator in use gives it: entries and list pages at the room their blocks take, until they are freed, the hash table with the nodes of its keys, and what the cache keeps beside its entries. It bounds nothing else in the process. A miss read by `find()` that would take the L1 over the budget is not cached, and while the L1 holds more, the maintenance sweeps evict the lowest-scored entries. What it counts and how to size it: [caching.md › What the budget counts](caching.md#what-the-budget-counts).
 
-The budget acts only when GDSF eviction is compiled in: CMake option `RELAIS_GDSF_ENABLED` (default `OFF`), set before relais is added to the build. `cache::GDSFPolicy` (`cache/GDSFPolicy.h`) exposes it:
+The budget acts only when GDSF eviction is compiled in: CMake option `RELAIS_GDSF_ENABLED` (default `OFF`), set before relais is added to the build. As the first repository with an L1 is used, relais logs a warning when a budget is set without GDSF, or GDSF has no budget. `cache::GDSFPolicy` (`cache/GDSFPolicy.h`) exposes it:
 
 | Member | Semantics |
 |---|---|

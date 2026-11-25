@@ -379,9 +379,9 @@ if(RELAIS_BUILD_TESTS)
     # relais's headers as under a standard library other than libstdc++
     # (fixtures/OtherStandardLibrary.h). No database.
     relais_add_test(test_relais_heap_bytes_other_stdlib tests/relais/test_heap_bytes_other_stdlib.cpp LABELS "relais;gdsf")
-    # The warning of a budget the L1 may exceed, from the process's policy: one
-    # test case, run whole in a process of its own, with the budget's variable
-    # set and not; with GDSF and without. No database.
+    # The warnings of the memory budget, from the process's policy: one test
+    # case, run whole in a process of its own, with the budget's variable set
+    # and not; with GDSF and without. No database.
     function(relais_add_budget_warning_test name)
         cmake_parse_arguments(ARG "" "" "DEFINITIONS;ENVIRONMENTS" ${ARGN})
         add_executable(${name} tests/relais/test_budget_warning.cpp
@@ -404,7 +404,7 @@ if(RELAIS_BUILD_TESTS)
     relais_add_budget_warning_test(test_relais_budget_warning
         DEFINITIONS "RELAIS_GDSF_ENABLED=1" ENVIRONMENTS none budget)
     if(NOT RELAIS_GDSF_ENABLED)
-        relais_add_budget_warning_test(test_relais_budget_warning_no_gdsf ENVIRONMENTS budget)
+        relais_add_budget_warning_test(test_relais_budget_warning_no_gdsf ENVIRONMENTS none budget)
     endif()
     # Sees the entry pool's malloc calls: linked with --wrap=malloc.
     relais_add_test(test_relais_entry_layout  tests/relais/test_entry_layout.cpp        LABELS "relais;gdsf")
