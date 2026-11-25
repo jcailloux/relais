@@ -379,6 +379,33 @@ if(RELAIS_BUILD_TESTS)
     # relais's headers as under a standard library other than libstdc++
     # (fixtures/OtherStandardLibrary.h). No database.
     relais_add_test(test_relais_heap_bytes_other_stdlib tests/relais/test_heap_bytes_other_stdlib.cpp LABELS "relais;gdsf")
+    # The warning of a budget the L1 may exceed, from the process's policy: one
+    # test case, run whole in a process of its own, with the budget's variable
+    # set and not; with GDSF and without. No database.
+    function(relais_add_budget_warning_test name)
+        cmake_parse_arguments(ARG "" "" "DEFINITIONS;ENVIRONMENTS" ${ARGN})
+        add_executable(${name} tests/relais/test_budget_warning.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/LsanSuppressions.cpp)
+        target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_definitions(${name} PRIVATE RELAIS_BUILDING_TESTS ${ARG_DEFINITIONS})
+        target_link_libraries(${name} PRIVATE jcailloux::relais Catch2::Catch2WithMain)
+        foreach(environment IN LISTS ARG_ENVIRONMENTS)
+            if(environment STREQUAL "none")
+                add_test(NAME ${name} COMMAND ${name})
+                set_tests_properties(${name} PROPERTIES LABELS "relais;gdsf")
+            else()
+                add_test(NAME ${name}_env COMMAND ${name})
+                set_tests_properties(${name}_env PROPERTIES
+                    ENVIRONMENT "RELAIS_L1_MAX_MEMORY=1048576"
+                    LABELS "relais;gdsf")
+            endif()
+        endforeach()
+    endfunction()
+    relais_add_budget_warning_test(test_relais_budget_warning
+        DEFINITIONS "RELAIS_GDSF_ENABLED=1" ENVIRONMENTS none budget)
+    if(NOT RELAIS_GDSF_ENABLED)
+        relais_add_budget_warning_test(test_relais_budget_warning_no_gdsf ENVIRONMENTS budget)
+    endif()
     # Sees the entry pool's malloc calls: linked with --wrap=malloc.
     relais_add_test(test_relais_entry_layout  tests/relais/test_entry_layout.cpp        LABELS "relais;gdsf")
     target_link_options(test_relais_entry_layout PRIVATE -Wl,--wrap=malloc)

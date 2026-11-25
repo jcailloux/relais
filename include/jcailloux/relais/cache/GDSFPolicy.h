@@ -14,6 +14,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stop_token>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "jcailloux/relais/cache/L1Ledger.h"
 #include "jcailloux/relais/cache/Metrics.h"
 #include "jcailloux/relais/runtime/RuntimeThread.h"
+#include "jcailloux/relais/BlockBytes.h"
 #include "jcailloux/relais/Log.h"
 
 #ifndef RELAIS_GDSF_ENABLED
@@ -271,10 +273,15 @@ public:
     /// Configure the policy. Call once at startup before any repo access.
     /// Excluded from the sweeps, which read it.
     void configure(const GDSFConfig& cfg) {
-        std::lock_guard exclusion(sweep_mu_);
-        config_ = cfg;
-        linear_below_ = detail::Decay::linearBelow(cfg.decay_rate);
-        if (cfg.max_memory > 0) max_memory_ = cfg.max_memory;
+        bool budget;
+        {
+            std::lock_guard exclusion(sweep_mu_);
+            config_ = cfg;
+            linear_below_ = detail::Decay::linearBelow(cfg.decay_rate);
+            if (cfg.max_memory > 0) max_memory_ = cfg.max_memory;
+            budget = max_memory_ > 0;
+        }
+        if (budget) warnOfUndercount();
     }
 
     const GDSFConfig& config() const { return config_; }
@@ -518,6 +525,21 @@ private:
             runtime::detail::RuntimeThread::on_tick.store(
                 [] () noexcept { GDSFPolicy::instance().refreshCacheBytes(); },
                 std::memory_order_release);
+        }
+        if (max_memory_ > 0) warnOfUndercount();
+    }
+
+    /// Warns, once, when this allocator leaves the L1 weighing its blocks
+    /// below the room they take, so that it may hold more than its budget
+    /// (undercountWarning, BlockBytes.h). Called as a budget is set; reads the
+    /// allocator's classes if no weighing has yet. Without GDSF, no budget
+    /// holds the L1: nothing to warn of.
+    void warnOfUndercount() {
+        if constexpr (enabled) {
+            if (undercount_warned_.exchange(true, std::memory_order_relaxed)) return;
+            const std::string_view why = ::jcailloux::relais::detail::undercountWarning(
+                ::jcailloux::relais::detail::BlockSizes::process());
+            if (!why.empty()) RELAIS_LOG_WARN << why;
         }
     }
 
@@ -765,6 +787,8 @@ private:
     GDSFConfig config_{};
     uint32_t linear_below_ = detail::Decay::linearBelow(GDSFConfig{}.decay_rate);
     size_t max_memory_;
+    // Set as the first budget is: warnOfUndercount has run.
+    std::atomic<bool> undercount_warned_{false};
 
     // Repo registry (reader-writer lock: enroll=write, threshold/sweep=read)
     mutable std::shared_mutex registry_mutex_;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <string_view>
 
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
@@ -49,8 +50,11 @@ namespace jcailloux::relais::detail {
 // read: a block weighs the same from its allocation to its release.
 //
 // Assumes relais's blocks come from malloc, as the default operator new does.
-// Where the platform cannot report a block's usable size, every block weighs
-// its request.
+// Where the platform cannot report a block's usable size, or the allocator
+// reports the bytes each block requests instead of its class (musl's malloc,
+// mimalloc built in secure or debug mode, a sanitizer's), every block weighs
+// its request: below the room it takes. A memory budget then warns of it
+// (undercountWarning).
 
 /// How relais reads an allocator: allocate, resize and release a block, and
 /// report a block's usable size (nullptr where the platform cannot).
@@ -97,15 +101,21 @@ public:
     /// so taken from the heap.
     static constexpr size_t kShrunkFrom = 64 * 1024;
 
+    /// What the allocator reports of a block, as the table reads it.
+    enum class Reports : uint8_t {
+        Classes,   // its class: the room the block takes, less its header
+        Requests,  // the bytes the block requests, below the room it takes
+        Nothing,   // nothing: the platform cannot report it
+    };
+
     /// Reads the classes of `a` up to kTableLimit: about 20,000 blocks, none
     /// over glibc's default mmap threshold, each released at once.
     explicit BlockSizes(const AllocatorProbe& a) : usable_(a.usable) {
         if (usable_ == nullptr) {
             // Nothing to read: each request is its own weight.
+            reports_ = Reports::Nothing;
             shift_ = 0;
             for (size_t n = 1; n <= kTableLimit; ++n) table_[n - 1] = static_cast<uint32_t>(n);
-            RELAIS_LOG_DEBUG << "relais: this platform does not report the usable size of a "
-                                "block; the L1 weighs each block at the bytes it requests";
             return;
         }
 
@@ -152,6 +162,12 @@ public:
         }
         if (shift_ == 0) {
             for (size_t n = 1; n <= kTableLimit; ++n) table_[n - 1] = static_cast<uint32_t>(classOf(n));
+            // Every request read at its own size: no allocator's blocks span
+            // so (each spans a multiple of 8 bytes at least), so the allocator
+            // reports the requests.
+            bool requests = true;
+            for (size_t n = 1; n <= kTableLimit; ++n) requests = requests && table_[n - 1] == n;
+            if (requests) reports_ = Reports::Requests;
         }
 
         // A size word in front of each block shows in every class (headerOf);
@@ -232,6 +248,10 @@ public:
     /// Whether the allocator keeps a size word in front of each block.
     [[nodiscard]] bool hasSizeWord() const noexcept { return size_word_; }
 
+    /// What the allocator reports of a block. Only its classes weigh each
+    /// block at the room it takes; else each weighs its request.
+    [[nodiscard]] Reports reports() const noexcept { return reports_; }
+
 #ifdef RELAIS_BUILDING_TESTS
     /// Tests only: the calling thread weighs its blocks with `sizes` instead
     /// of the process's (nullptr: the process's again).
@@ -249,6 +269,7 @@ private:
 #endif
 
     size_t (*usable_)(const void*);
+    Reports reports_ = Reports::Classes;
     bool size_word_ = false;
     unsigned shift_ = 3;
     // One entry per slice of requests: 2,048 used of 16,384 when slices hold.
@@ -275,6 +296,48 @@ template<size_t N>
     static_assert(N <= BlockSizes::kTableLimit,
                   "mostBlockBytes: a block beyond the table has no class to bound");
     return BlockSizes::process().mostBytes(N);
+}
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(__SANITIZE_HWADDRESS__)
+#define JCX_RELAIS_DETAIL_SANITIZER_MALLOC 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) \
+    || __has_feature(memory_sanitizer) || __has_feature(hwaddress_sanitizer)
+#define JCX_RELAIS_DETAIL_SANITIZER_MALLOC 1
+#endif
+#endif
+
+/// Whether a sanitizer's malloc serves the process (AddressSanitizer,
+/// ThreadSanitizer, MemorySanitizer, HWAddressSanitizer): it reports the bytes
+/// each block requests.
+#if defined(JCX_RELAIS_DETAIL_SANITIZER_MALLOC)
+inline constexpr bool kSanitizerMalloc = true;
+#undef JCX_RELAIS_DETAIL_SANITIZER_MALLOC
+#else
+inline constexpr bool kSanitizerMalloc = false;
+#endif
+
+/// What a memory budget must be warned of under `sizes`: the L1 weighs each
+/// block at its request, below the room it takes, and may hold more than its
+/// budget. Empty when each block weighs its room, and under a sanitizer's
+/// malloc: a build for tests, which weigh at the requests knowingly.
+[[nodiscard]] inline std::string_view undercountWarning(const BlockSizes& sizes) noexcept {
+    switch (sizes.reports()) {
+        case BlockSizes::Reports::Classes:
+            return {};
+        case BlockSizes::Reports::Requests:
+            if constexpr (kSanitizerMalloc) return {};
+            return "relais: this allocator reports the bytes each block requests, not the room the "
+                   "block takes (musl's malloc, mimalloc built in secure or debug mode); the L1 "
+                   "weighs its blocks below their room, and may hold more than its memory budget. "
+                   "Use glibc's malloc, jemalloc or mimalloc in its default build, or leave memory "
+                   "to spare beyond the budget";
+        case BlockSizes::Reports::Nothing:
+            return "relais: this platform does not report the room a block takes; the L1 weighs "
+                   "each block at the bytes it requests, below its room, and may hold more than "
+                   "its memory budget. Leave memory to spare beyond the budget";
+    }
+    return {};
 }
 
 }  // namespace jcailloux::relais::detail

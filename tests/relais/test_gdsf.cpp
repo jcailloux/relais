@@ -2203,6 +2203,7 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
                 // word (8) in front of it, rounded to 16, never under 32.
                 CHECK(sizes.hasSizeWord());
                 CHECK(sizes.granularity() == 8);
+                CHECK(sizes.reports() == BlockSizes::Reports::Classes);
                 checkTable(sizes, [](size_t n) { return std::max<size_t>(32, roundUp(n + 8, 16)); });
                 break;
             case TestMalloc::Jemalloc:
@@ -2210,6 +2211,7 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
                 // Classes on multiples of 8, the metadata out of the block.
                 CHECK_FALSE(sizes.hasSizeWord());
                 CHECK(sizes.granularity() == 8);
+                CHECK(sizes.reports() == BlockSizes::Reports::Classes);
                 CHECK(sizes.bytes(1) == 8);
                 CHECK(sizes.bytes(9) == 16);
                 break;
@@ -2217,6 +2219,7 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
                 // The request itself, read byte by byte.
                 CHECK_FALSE(sizes.hasSizeWord());
                 CHECK(sizes.granularity() == 1);
+                CHECK(sizes.reports() == BlockSizes::Reports::Requests);
                 checkTable(sizes, requestedSize);
                 break;
         }
@@ -2367,6 +2370,7 @@ TEST_CASE("Block bytes - reading an allocator", "[gdsf][block-bytes]")
         auto sizes = Fake::read();
         CHECK(sizes->granularity() == 8);
         CHECK_FALSE(sizes->hasSizeWord());  // 16, 32…: 0 modulo 16
+        CHECK(sizes->reports() == BlockSizes::Reports::Classes);
         checkTable(*sizes, classesOf16);
 
         // A block at hand is read on itself, whatever the request says.
@@ -2385,6 +2389,7 @@ TEST_CASE("Block bytes - reading an allocator", "[gdsf][block-bytes]")
         auto sizes = Fake::read();
         CHECK(sizes->granularity() == 8);
         CHECK(sizes->hasSizeWord());
+        CHECK(sizes->reports() == BlockSizes::Reports::Classes);
         checkTable(*sizes, [](size_t n) { return std::max<size_t>(32, roundUp(n + 8, 16)); });
 
         void* heap = Fake::allocate(20'001);
@@ -2459,17 +2464,21 @@ TEST_CASE("Block bytes - reading an allocator", "[gdsf][block-bytes]")
     }
 
     SECTION("[block-bytes] slices that hold two classes: read byte by byte") {
+        // Classes still: each spans requests.
         auto by12 = FakeMalloc<classesOf12>::read();
         CHECK(by12->granularity() == 1);
+        CHECK(by12->reports() == BlockSizes::Reports::Classes);
         checkTable(*by12, classesOf12);
 
+        // Each request at its own size: the allocator reports the requests.
         auto exact = FakeMalloc<requestedSize>::read();
         CHECK(exact->granularity() == 1);
         CHECK_FALSE(exact->hasSizeWord());
+        CHECK(exact->reports() == BlockSizes::Reports::Requests);
         checkTable(*exact, requestedSize);
     }
 
-    SECTION("[block-bytes] no usable size to read: each block at its request, and a message") {
+    SECTION("[block-bytes] no usable size to read: each block at its request, nothing said") {
         namespace log = jcailloux::relais::log;
         AllocatorProbe blind = FakeMalloc<classesOf16>::kProbe;
         blind.usable = nullptr;
@@ -2479,11 +2488,47 @@ TEST_CASE("Block bytes - reading an allocator", "[gdsf][block-bytes]")
         auto sizes = FakeMalloc<classesOf16>::read(blind);
         log::setCallback(previous);
 
-        CHECK(tl_logged.find("usable size") != std::string::npos);
+        // A budget is warned of it (GDSFPolicy), not the read.
+        CHECK(tl_logged.empty());
+        CHECK(sizes->reports() == BlockSizes::Reports::Nothing);
         checkTable(*sizes, requestedSize);
         void* block = FakeMalloc<classesOf16>::allocate(50);
         CHECK(sizes->bytes(41, block) == 41);
         FakeMalloc<classesOf16>::release(block);
+    }
+
+    SECTION("[block-bytes] what a budget is warned of: blocks weighed below their room") {
+        using jcailloux::relais::detail::kSanitizerMalloc;
+        using jcailloux::relais::detail::undercountWarning;
+        constexpr std::string_view kRequests = "this allocator reports the bytes each block requests";
+        constexpr std::string_view kNothing = "this platform does not report the room a block takes";
+
+        // Its classes: each block at its room, nothing to warn of.
+        CHECK(undercountWarning(*FakeMalloc<classesOf16>::read()).empty());
+        CHECK(undercountWarning(*FakeMalloc<glibcLike>::read()).empty());
+        CHECK(undercountWarning(*FakeMalloc<classesOf12>::read()).empty());
+
+        // The requests: each block below its room, but a sanitizer's malloc
+        // serves a test build, which knows it.
+        const auto requests = undercountWarning(*FakeMalloc<requestedSize>::read());
+        if constexpr (kSanitizerMalloc) {
+            CHECK(requests.empty());
+        } else {
+            CHECK(requests.find(kRequests) != std::string_view::npos);
+            CHECK(requests.find("budget") != std::string_view::npos);
+        }
+
+        // No size at all: whatever the build.
+        AllocatorProbe blind = FakeMalloc<classesOf16>::kProbe;
+        blind.usable = nullptr;
+        const auto nothing = undercountWarning(*FakeMalloc<classesOf16>::read(blind));
+        CHECK(nothing.find(kNothing) != std::string_view::npos);
+        CHECK(nothing.find("budget") != std::string_view::npos);
+
+        // relais tells a sanitizer build as the tests do; the allocators the
+        // tests run under leave nothing to warn of.
+        CHECK(kSanitizerMalloc == (testMalloc() == TestMalloc::Sanitizer));
+        CHECK(undercountWarning(BlockSizes::process()).empty());
     }
 }
 
