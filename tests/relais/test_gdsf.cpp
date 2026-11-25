@@ -2040,12 +2040,43 @@ struct FreeDeleter {
     void operator()(int* p) const { std::free(p); }
 };
 
+/// Another library's type, without a default constructor.
+class Ticket {
+public:
+    explicit Ticket(std::string code) : code_(std::move(code)) {}
+    [[nodiscard]] const std::string& code() const noexcept { return code_; }
+
+private:
+    std::string code_;
+};
+
+/// glaze counts an aggregate's members by initializing it from the front:
+/// the Ticket, after the first member, stops the count at 0.
+struct TicketHolder { std::string name; Ticket ticket; };
+/// The same members, listed in a glz::meta: glaze counts nothing.
+struct ListedTicketHolder { std::string name; Ticket ticket; };
+/// The Ticket first: each count initializes it, and the rest by default.
+struct TicketFirst { Ticket ticket; std::string name; };
+/// No member, though its destructor does something: nothing held.
+struct NoMembers { ~NoMembers() {} };
+
 }  // namespace
 
 template<>
 struct glz::meta<MetaListed> {
     using T = MetaListed;
     static constexpr auto value = glz::object("label", &T::label, "rank", &T::rank, "notes", &T::notes);
+};
+
+template<>
+struct glz::meta<ListedTicketHolder> {
+    using T = ListedTicketHolder;
+    static constexpr auto value = glz::object("name", &T::name, "ticket", &T::ticket);
+};
+
+template<>
+struct jcailloux::relais::HeapBytes<Ticket> {
+    size_t operator()(const Ticket& t, BlockWeigher& w) const { return w(t.code()); }
 };
 
 template<>
@@ -2177,6 +2208,18 @@ TEST_CASE("Entry bytes - heapBytes names every block a value owns, at its reques
         CHECK(heapBytes(std::array<int64_t, 4>{1, 2, 3, 4}) == 0);
         CHECK(heapBytes(std::optional<int64_t>{7}) == 0);
         CHECK(heapBytes(relais_test::Priority::High) == 0);
+    }
+
+    SECTION("[entry-bytes] a struct whose members glaze does not see is refused, not weighed 0") {
+        namespace hb = jcailloux::relais::detail::heap_bytes;
+        STATIC_REQUIRE(hb::reflection_sees_no_member<TicketHolder>);
+        STATIC_REQUIRE_FALSE(hb::reflection_sees_no_member<ListedTicketHolder>);
+        STATIC_REQUIRE_FALSE(hb::reflection_sees_no_member<TicketFirst>);
+        STATIC_REQUIRE_FALSE(hb::reflection_sees_no_member<NoMembers>);
+        STATIC_REQUIRE_FALSE(hb::reflection_sees_no_member<relais_test::TestAddress>);
+        CHECK(heapBytes(ListedTicketHolder{kLong, Ticket(kLong)}) == 2 * kLongBytes);
+        CHECK(heapBytes(TicketFirst{Ticket(kLong), kLong}) == 2 * kLongBytes);
+        CHECK(heapBytes(NoMembers{}) == 0);
     }
 
     SECTION("[entry-bytes] a hand-written mapping is counted through reflection") {

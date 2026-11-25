@@ -148,6 +148,9 @@
   for its type, or for the type that holds it. Such a member is:
   - a type relais has no rule for (`std::shared_ptr`, another library's
     container…);
+  - a struct whose members glaze's reflection does not see: one with a member,
+    after the first, that has no default constructor (list its members in a
+    `glz::meta`);
   - a container whose allocator is not `std::allocator` (`std::pmr`, a pool);
   - a `std::string` under libstdc++'s old ABI (`_GLIBCXX_USE_CXX11_ABI=0`);
   - a `std::unordered_map` or `std::unordered_set` (and multi) whose hasher or

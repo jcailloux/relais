@@ -317,6 +317,9 @@ if(RELAIS_BUILD_TESTS)
     relais_add_compile_fail_test(compile_fail_heap_bytes_unsupported
         tests/compile_fail/heap_bytes_unsupported.cpp
         "heapBytes: no rule counts the heap this type owns")
+    relais_add_compile_fail_test(compile_fail_heap_bytes_unseen_members
+        tests/compile_fail/heap_bytes_unseen_members.cpp
+        "heapBytes: glaze's reflection sees no member of this struct")
     relais_add_compile_fail_test(compile_fail_heap_bytes_counted_twice
         tests/compile_fail/heap_bytes_counted_twice.cpp
         "heapBytes: this container's allocator counts its blocks already")

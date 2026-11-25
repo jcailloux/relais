@@ -134,7 +134,10 @@ namespace jcailloux::relais::detail {
 //     elements live inside them; only what those elements own is added;
 //   - glz::raw_json: its string;
 //   - a struct: the sum over its members, through glaze's reflection (an
-//     aggregate, or a glz::meta object listing its data members);
+//     aggregate, or a glz::meta object listing its data members). glaze
+//     counts an aggregate's members by initializing it from the front: a
+//     member after the first without a default constructor stops the count
+//     at 0, and such a struct, which would weigh nothing, does not compile;
 //   - std::map, std::set (and multi), std::list, std::forward_list: one node
 //     block per element;
 //   - std::deque: its map, an array of buffer addresses, and its buffers,
@@ -498,6 +501,15 @@ inline constexpr bool has_standard_rule =
 template<typename T>
 concept weighed_by_relais = owns_nothing<T> || (has_standard_rule<T> && !relais_refuses<T>);
 
+/// A struct whose members glaze's reflection does not see, though it has
+/// some. glaze counts an aggregate's members by initializing it from the
+/// front, with one more value each time: a member after the first without a
+/// default constructor makes the first try fail, and the count stops at 0. A
+/// wrong count other than 0 does not compile (glaze binds the members to it).
+template<typename T>
+concept reflection_sees_no_member = glz::reflectable<T> && !std::is_empty_v<T>
+    && glz::tuple_size_v<decltype(glz::to_tie(std::declval<T&>()))> == 0;
+
 /// Whether HeapBytes<T> is specialized: the primary template cannot be made.
 template<typename T>
 concept has_heap_bytes_rule = std::is_default_constructible_v<::jcailloux::relais::HeapBytes<T>>;
@@ -640,6 +652,12 @@ size_t heapBytes(const T& v) {
         return [&]<size_t... I>(std::index_sequence<I...>) {
             return (size_t{0} + ... + heapBytes(v.*glz::get<I>(values)));
         }(std::make_index_sequence<glz::reflect<U>::size>{});
+    } else if constexpr (reflection_sees_no_member<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: glaze's reflection sees no member of this struct (a member after "
+            "the first has no default constructor); list its members in a glz::meta, or "
+            "specialize jcailloux::relais::HeapBytes for it");
+        return 0;
     } else if constexpr (glz::reflectable<U>) {
         auto members = glz::to_tie(v);
         return [&]<size_t... I>(std::index_sequence<I...>) {
