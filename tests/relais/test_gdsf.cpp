@@ -57,7 +57,6 @@
 
 #include <dlfcn.h>
 #include <malloc.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "fixtures/test_helper.h"
@@ -65,6 +64,7 @@
 #include "fixtures/RelaisTestAccessors.h"
 #include "fixtures/AllocationCounter.h"
 #include "fixtures/TestAllocator.h"
+#include "fixtures/GlibcFreeChunks.h"
 #include "fixtures/generated/TestOrderEntity.h"
 #include <jcailloux/relais/WeighedFunction.h>
 #include <jcailloux/relais/cache/L1Ledger.h>
@@ -1856,142 +1856,73 @@ size_t glibcLike(size_t n) {
     if (n >= 128 * 1024) return roundUp(n + 16, 4096) - 16;
     return std::max<size_t>(32, roundUp(n + 8, 16)) - 8;
 }
+/// glibc's, with every fourth block of a request served from a free chunk
+/// 16 bytes larger, whole, as glibc serves one when the rest would be too
+/// small to split.
+size_t glibcServedWhole(size_t n) {
+    static thread_local size_t served = 0;
+    return glibcLike(n) + (served++ % 4 == 0 ? 16 : 0);
+}
 
-/// While alive, glibc holds no free chunk of 32 bytes (the class of requests
-/// of 1 to 24) and free chunks of 48 between blocks in use: it then serves a
-/// request of 1 to 24 from a chunk of 48, whole, the 16 bytes left being too
-/// few for a chunk. The first read of the classes may meet that state: the
-/// heap at the first tier is the program's.
-class FreeChunksOfTheNextClass {
-public:
-    FreeChunksOfTheNextClass() {
-        held_.reserve(size_t{1} << 18);
-        std::vector<void*> planted;
-        planted.reserve(kPlanted);
-        // The fast lists merged into the others first: there, free chunks
-        // never lie side by side.
-        malloc_trim(0);
-        // The free chunks of 32 and 48 taken, so that the ones planted lie
-        // between two blocks in use and keep their size once free.
-        const bool took = takeAll(24, 32) && takeAll(40, 48);
-        void* room = std::malloc(kRoom);
-        for (size_t i = 0; i < kPlanted; ++i) {
-            planted.push_back(std::malloc(40));
-            held_.push_back(std::malloc(40));
-        }
-        // Freed, the planted chunks wait in the per-thread cache and the fast
-        // list of 48, which serve only requests of their own class. The
-        // chunks of 32 that cutting them left are taken next, then cut from
-        // `room`: from the top of the heap, glibc would first merge the fast
-        // lists into the others, and these chunks of 32 would take the
-        // planted ones.
-        for (void* p : planted) std::free(p);
-        std::free(room);
-        took_ = took && takeAll(24, 32);
-        // The fast list merged into the others: a request of 1 to 24 reaches
-        // the chunks of 48 there.
-        malloc_trim(0);
-    }
-    ~FreeChunksOfTheNextClass() {
-        for (void* p : held_) std::free(p);
-    }
-    FreeChunksOfTheNextClass(const FreeChunksOfTheNextClass&) = delete;
-    FreeChunksOfTheNextClass& operator=(const FreeChunksOfTheNextClass&) = delete;
-
-    /// Whether every free chunk of 32 and 48 bytes was taken, before and
-    /// after planting.
-    [[nodiscard]] bool took() const { return took_; }
-
-private:
-    static constexpr size_t kPlanted = 64;
-    /// Room for the chunks of 32 taken after planting, ahead of the top of the
-    /// heap: those cutting left, and the 32 in a row of takeAll.
-    static constexpr size_t kRoom = 4096;
-
-    /// Allocates blocks of n bytes, in chunks of `chunk`, until 32 in a row
-    /// lie one after the other: glibc cuts those from a larger free chunk or
-    /// from the top of the heap, which it does only once no free chunk of
-    /// their class is left. Free chunks never lie so: glibc merges free
-    /// neighbors, and its per-thread cache keeps at most 7 of a class.
-    bool takeAll(size_t n, size_t chunk) {
-        const char* previous = nullptr;
-        size_t in_a_row = 0;
-        while (held_.size() < held_.capacity()) {
-            auto* p = static_cast<char*>(std::malloc(n));
-            held_.push_back(p);
-            in_a_row = previous != nullptr && p == previous + chunk ? in_a_row + 1 : 0;
-            previous = p;
-            if (in_a_row == 32) return true;
-        }
-        return false;
-    }
-
-    std::vector<void*> held_;
-    bool took_ = false;
-};
-
-/// What BlockSizes reads from glibc in that state (FreeChunksOfTheNextClass).
+/// What BlockSizes reads from glibc while it serves a request of 1 to 24 bytes
+/// from a chunk of 48, whole (FreeChunksOfTheNextClass<32>).
 struct NextClassReading {
-    bool reported = false;      // the child process reported its reading
     bool took = false;          // every free chunk of 32 and 48 bytes taken
     size_t served_one = 0;      // the usable size a request of 1 then gets
     bool size_word = false;
     size_t granularity = 0;
     size_t mismatches = 0;      // requests the table weighs off glibc's classes
     size_t first = 0;           // the first of them
+    size_t most_one = 0;        // the most room it weighs a request of 1 at
 };
 
-/// Builds that state, then reads the classes, in a child process: there the
-/// calling thread runs alone, so no other thread frees into the heap while
-/// the state is built.
-NextClassReading readInNextClassState() {
-    int fds[2];
-    if (pipe(fds) != 0) return {};
-    const pid_t child = fork();
-    if (child == 0) {
-        close(fds[0]);
+/// Builds that state, then reads the classes, in a child process.
+std::optional<NextClassReading> readInNextClassState() {
+    return relais_test::inChildProcess<NextClassReading>([] {
         NextClassReading r;
-        {
-            FreeChunksOfTheNextClass state;
-            r.took = state.took();
-            void* one = std::malloc(1);
-            r.served_one = malloc_usable_size(one);
-            std::free(one);
-            auto sizes = std::make_unique<BlockSizes>(jcailloux::relais::detail::kMallocProbe);
-            r.size_word = sizes->hasSizeWord();
-            r.granularity = sizes->granularity();
-            for (size_t n = 1; n <= BlockSizes::kTableLimit; ++n) {
-                // glibc's chunk: max(32, ⌈n + 8⌉₁₆) bytes, its size word included.
-                if (sizes->bytes(n) != std::max<size_t>(32, roundUp(n + 8, 16)) && r.mismatches++ == 0) {
-                    r.first = n;
-                }
+        relais_test::FreeChunksOfTheNextClass<32> state;
+        r.took = state.took();
+        void* one = std::malloc(1);
+        r.served_one = malloc_usable_size(one);
+        std::free(one);
+        auto sizes = std::make_unique<BlockSizes>(jcailloux::relais::detail::kMallocProbe);
+        r.size_word = sizes->hasSizeWord();
+        r.granularity = sizes->granularity();
+        for (size_t n = 1; n <= BlockSizes::kTableLimit; ++n) {
+            // glibc's chunk: max(32, ⌈n + 8⌉₁₆) bytes, its size word included.
+            if (sizes->bytes(n) != std::max<size_t>(32, roundUp(n + 8, 16)) && r.mismatches++ == 0) {
+                r.first = n;
             }
         }
-        r.reported = true;
-        const bool written = write(fds[1], &r, sizeof r) == static_cast<ssize_t>(sizeof r);
-        _exit(written ? 0 : 1);
-    }
-    close(fds[1]);
-    NextClassReading r;
-    const bool got = child > 0 && read(fds[0], &r, sizeof r) == static_cast<ssize_t>(sizeof r);
-    close(fds[0]);
-    int status = 0;
-    if (child > 0) waitpid(child, &status, 0);
-    if (!got || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
-    return r;
+        r.most_one = sizes->mostBytes(1);
+        return r;
+    });
 }
 
-/// Every request up to the table's limit weighs what `expected` says.
-template<typename Expected>
-void checkTable(const BlockSizes& sizes, Expected expected) {
+/// Every request up to the table's limit weighs what `expected` says, as
+/// `weigh` weighs it.
+template<typename Weigh, typename Expected>
+void checkWeights(Weigh weigh, Expected expected) {
     size_t mismatches = 0, first = 0;
     for (size_t n = 1; n <= BlockSizes::kTableLimit; ++n) {
-        if (sizes.bytes(n) != expected(n) && mismatches++ == 0) first = n;
+        if (weigh(n) != expected(n) && mismatches++ == 0) first = n;
     }
-    size_t weighed = first ? sizes.bytes(first) : 0;
+    size_t weighed = first ? weigh(first) : 0;
     size_t wanted = first ? expected(first) : 0;
     CAPTURE(first, weighed, wanted);
     CHECK(mismatches == 0);
+}
+
+/// The same for the table: each request at its class.
+template<typename Expected>
+void checkTable(const BlockSizes& sizes, Expected expected) {
+    checkWeights([&](size_t n) { return sizes.bytes(n); }, expected);
+}
+
+/// The same for a block out of reach: each request at the most room it may take.
+template<typename Expected>
+void checkMost(const BlockSizes& sizes, Expected expected) {
+    checkWeights([&](size_t n) { return sizes.mostBytes(n); }, expected);
 }
 
 thread_local std::string tl_logged;
@@ -2242,6 +2173,28 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
         CHECK(blockBytes(0) == 0);  // no block
     }
 
+    SECTION("[block-bytes] a block out of reach weighs no less than any block of its request") {
+        const auto& sizes = BlockSizes::process();
+        // Four blocks of each request: under glibc, a block may be served from
+        // a free block 16 bytes larger, whole (FreeChunksOfTheNextClass).
+        size_t under = 0, first = 0;
+        for (size_t n = 1; n <= BlockSizes::kTableLimit; ++n) {
+            std::array<void*, 4> blocks{};
+            for (void*& p : blocks) p = std::malloc(n);
+            for (void* p : blocks) {
+                size_t room = malloc_usable_size(p) + heapBlockHeader();
+                if (sizes.mostBytes(n) < room && under++ == 0) first = n;
+            }
+            for (void* p : blocks) std::free(p);
+        }
+        CAPTURE(first);
+        CHECK(under == 0);
+        CHECK(sizes.mostBytes(0) == 0);  // no block
+        // Only glibc hands out more than the class.
+        size_t over = testMalloc() == TestMalloc::Glibc ? 16 : 0;
+        checkMost(sizes, [&](size_t n) { return sizes.bytes(n) + over; });
+    }
+
     SECTION("[block-bytes] each allocator's classes, as the test knows them") {
         const auto& sizes = BlockSizes::process();
         switch (testMalloc()) {
@@ -2274,14 +2227,17 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
             SUCCEED("glibc's free lists");
             return;
         }
-        const NextClassReading reading = readInNextClassState();
-        REQUIRE(reading.reported);
-        REQUIRE(reading.took);
-        CHECK(reading.served_one == 40);  // the state is the one described
-        CHECK(reading.size_word);
-        CHECK(reading.granularity == 8);
-        CAPTURE(reading.first);
-        CHECK(reading.mismatches == 0);
+        const auto reading = readInNextClassState();
+        REQUIRE(reading.has_value());
+        REQUIRE(reading->took);
+        CHECK(reading->served_one == 40);  // the state is the one described
+        CHECK(reading->size_word);
+        CHECK(reading->granularity == 8);
+        CAPTURE(reading->first);
+        CHECK(reading->mismatches == 0);
+        // The block served whole takes the most room the table weighs a block
+        // out of reach at: its class, 32, and the 16 bytes left in it.
+        CHECK(reading->most_one == reading->served_one + heapBlockHeader());
     }
 
     SECTION("[block-bytes] a string's or a vector's block is read on itself, not weighed by its request") {
@@ -2438,6 +2394,50 @@ TEST_CASE("Block bytes - reading an allocator", "[gdsf][block-bytes]")
         CHECK(sizes->bytes(200'000, mapped) == 200'704);  // 49 pages: usable, two words
         Fake::release(mapped);
     }
+
+    SECTION("[block-bytes] a block out of reach: the most room its allocator may serve it") {
+        // A size word: a block may be served 16 bytes over its class, whole.
+        using Glibc = FakeMalloc<glibcServedWhole, glibcLike>;
+        auto glibc = Glibc::read();
+        REQUIRE(glibc->hasSizeWord());
+        checkMost(*glibc, [](size_t n) { return std::max<size_t>(32, roundUp(n + 8, 16)) + 16; });
+        // Of four blocks of each request, one is served whole: it reaches the
+        // bound, and none passes it.
+        size_t under = 0, below = 0, first = 0;
+        for (size_t n = 1; n <= BlockSizes::kTableLimit; ++n) {
+            size_t most = 0;
+            for (int i = 0; i < 4; ++i) {
+                void* p = Glibc::allocate(n);
+                most = std::max(most, glibc->bytes(n, p));
+                Glibc::release(p);
+            }
+            if (glibc->mostBytes(n) < most && under++ == 0) first = n;
+            if (glibc->mostBytes(n) > most) ++below;
+        }
+        CAPTURE(first);
+        CHECK(under == 0);
+        CHECK(below == 0);
+        CHECK(glibc->mostBytes(0) == 0);  // no block
+
+        // The metadata out of the block: each block from its class, no more.
+        auto classes = FakeMalloc<classesOf16>::read();
+        REQUIRE_FALSE(classes->hasSizeWord());
+        checkMost(*classes, classesOf16);
+        auto exact = FakeMalloc<requestedSize>::read();
+        checkMost(*exact, requestedSize);
+    }
+
+#if defined(__GLIBCXX__)
+    SECTION("[block-bytes] libstdc++ shows where each node is: the read says nothing of a bound") {
+        namespace log = jcailloux::relais::log;
+        auto previous = log::getCallback();
+        log::setCallback(&captureLog);
+        tl_logged.clear();
+        auto sizes = FakeMalloc<glibcLike>::read();
+        log::setCallback(previous);
+        CHECK(tl_logged.empty());
+    }
+#endif
 
     SECTION("[block-bytes] every fresh block from the next class: the shrunk block reads the class") {
         auto sizes = FakeMalloc<classUp, classesOf16>::read();

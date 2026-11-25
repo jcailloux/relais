@@ -326,6 +326,17 @@ if(RELAIS_BUILD_TESTS)
             "heapBytes: libstdc\\+\\+'s debug mode \\(_GLIBCXX_DEBUG\\) hides where"
             DEFINITIONS ${held})
     endforeach()
+    relais_add_compile_fail_test(compile_fail_heap_bytes_out_of_reach_bit_words
+        tests/compile_fail/heap_bytes_out_of_reach.cpp
+        "heapBytes: outside libstdc\\+\\+, a std::vector<bool>'s words are out of reach"
+        DEFINITIONS BIT_WORDS)
+    foreach(held LARGE_NODES ALIGNED_NODES)
+        string(TOLOWER ${held} held_name)
+        relais_add_compile_fail_test(compile_fail_heap_bytes_out_of_reach_${held_name}
+            tests/compile_fail/heap_bytes_out_of_reach.cpp
+            "heapBytes: outside libstdc\\+\\+, this container's nodes are out of reach"
+            DEFINITIONS ${held})
+    endforeach()
     relais_add_compile_fail_test(compile_fail_weighed_function_lambda
         tests/compile_fail/weighed_function_lambda.cpp
         "heapBytes: no rule counts the heap this type owns")
@@ -365,6 +376,9 @@ if(RELAIS_BUILD_TESTS)
     relais_add_test(test_relais_conditional_writes tests/relais/test_conditional_writes.cpp DEFINITIONS RELAIS_BUILDING_TESTS LABELS "relais;integration;db;conditional" RESOURCE_LOCK)
     relais_add_test(test_relais_conditional_contention tests/relais/test_conditional_writes_contention.cpp DEFINITIONS RELAIS_BUILDING_TESTS LABELS "relais;integration;db;conditional;concurrency" RESOURCE_LOCK)
     relais_add_test(test_relais_gdsf          tests/relais/test_gdsf.cpp                DEFINITIONS RELAIS_BUILDING_TESTS "RELAIS_GDSF_ENABLED=1" LABELS "relais;integration;db;gdsf"             RESOURCE_LOCK)
+    # relais's headers as under a standard library other than libstdc++
+    # (fixtures/OtherStandardLibrary.h). No database.
+    relais_add_test(test_relais_heap_bytes_other_stdlib tests/relais/test_heap_bytes_other_stdlib.cpp LABELS "relais;gdsf")
     # Sees the entry pool's malloc calls: linked with --wrap=malloc.
     relais_add_test(test_relais_entry_layout  tests/relais/test_entry_layout.cpp        LABELS "relais;gdsf")
     target_link_options(test_relais_entry_layout PRIVATE -Wl,--wrap=malloc)
@@ -409,6 +423,11 @@ if(RELAIS_BUILD_TESTS)
                 set_tests_properties(test_relais_ledger_${allocator} PROPERTIES
                     ENVIRONMENT "${preload}"
                     LABELS "relais;gdsf;ledger;allocator")
+                add_test(NAME test_relais_heap_bytes_other_stdlib_${allocator}
+                         COMMAND test_relais_heap_bytes_other_stdlib)
+                set_tests_properties(test_relais_heap_bytes_other_stdlib_${allocator} PROPERTIES
+                    ENVIRONMENT "${preload}"
+                    LABELS "relais;gdsf;allocator")
             endif()
         endforeach()
     endif()

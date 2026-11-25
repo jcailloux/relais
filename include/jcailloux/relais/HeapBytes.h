@@ -35,10 +35,12 @@ namespace jcailloux::relais::detail {
 // block weighs the room the allocator gives it, read on the block itself
 // (BlockBytes.h). The value's blocks never change while it is cached, so it
 // weighs the same for its whole life. The node layouts are libstdc++'s, the
-// reference toolchain: with another standard library, a node weighs the class
-// of an estimated size. The tests check every rule against the blocks a copy
-// of the value really holds, and the bytes each rule requests against a hand
-// count, so a change in any of them shows up.
+// reference toolchain, whose iterators show where each node is. Another
+// standard library hides it: a tree node then weighs the most room its block
+// may take (BlockSizes::mostBytes), at a size no smaller than its own. The
+// tests check every rule against the blocks a copy of the value really holds,
+// and the bytes each rule requests against a hand count, so a change in any of
+// them shows up.
 //   - a type with a trivial destructor frees nothing, so it owns nothing: 0
 //     (arithmetic types, enums, string_view, chrono types, PODs);
 //   - std::string: nothing while the characters fit in the object (short
@@ -67,7 +69,9 @@ namespace jcailloux::relais::detail {
 // std::allocator and operator new: a container with any other allocator
 // (std::pmr, a pool) does not compile, as its blocks may not come from malloc.
 // Nor does a container whose blocks libstdc++'s debug mode (_GLIBCXX_DEBUG)
-// hides: a node container, or a std::vector<bool>.
+// hides: a node container, or a std::vector<bool>. Nor, under another standard
+// library, a block hidden and too large to bound: a std::vector<bool>'s words,
+// and a tree node too large or too aligned (hidden_nodes_bounded).
 // Any other type does not compile: a member is never silently counted as 0,
 // nor a container whose allocator already counts its blocks counted twice.
 
@@ -133,41 +137,32 @@ constexpr size_t roundUp(size_t n, size_t align) {
     return (n + align - 1) / align * align;
 }
 
+/// Whether the standard library shows where a node's block is, and a
+/// std::vector<bool>'s words: libstdc++'s iterators hold their addresses.
+inline constexpr bool kBlocksAtHand =
+#if defined(__GLIBCXX__)
+    true;
+#else
+    false;
+#endif
+
+#if defined(__GLIBCXX__)
 /// The block of a std::vector<bool>'s words: libstdc++'s iterator holds its
-/// address. Elsewhere unknown: the block weighs the class of its request.
+/// address.
 template<typename Alloc>
 const void* bitWords(const std::vector<bool, Alloc>& v) {
-#if defined(__GLIBCXX__)
     return v.begin()._M_p;
-#else
-    (void)v;
-    return nullptr;
-#endif
 }
 
 /// The block of the node a container's iterator stands on: libstdc++'s tree
 /// and hash iterators hold the node's address, and the node's links come first
-/// in its block. Elsewhere unknown: the node weighs the class of its size.
+/// in its block.
 template<typename It>
 const void* nodeBlock(const It& it) {
-#if defined(__GLIBCXX__)
     if constexpr (requires { it._M_node; }) return it._M_node;
     else return it._M_cur;
-#else
-    (void)it;
-    return nullptr;
+}
 #endif
-}
-
-/// The node blocks of a node container and what its elements own.
-template<size_t NodeBytes, typename Container>
-size_t nodesHeapBytes(const Container& c) {
-    size_t n = 0;
-    for (auto it = c.begin(); it != c.end(); ++it) {
-        n += blockBytes(NodeBytes, nodeBlock(it)) + heapBytes(*it);
-    }
-    return n;
-}
 
 /// Whether heapBytes can read a hash container's bucket array on its block:
 /// libstdc++'s hash table keeps the array's address as its first member, at
@@ -194,15 +189,27 @@ const void* bucketArray(const Container& c) {
 /// A red-black tree node (std::_Rb_tree_node): its base holds the color, an
 /// int padded to a word, and the parent, left and right links, four words in
 /// all; the value follows at its own alignment; the node is rounded to the
-/// stricter of the two alignments.
+/// stricter of the two alignments. libc++'s and MSVC's nodes hold the same
+/// three links and their color in less than four words: none is larger.
 template<typename V>
 inline constexpr size_t kTreeNodeBytes = roundUp(
     roundUp(4 * sizeof(void*), alignof(V)) + sizeof(V),
     std::max(alignof(void*), alignof(V)));
 
+/// Whether the most room a tree container's nodes may take is known when the
+/// standard library hides their blocks: each node within the table's classes,
+/// and taken by the plain operator new. A value aligned beyond what operator
+/// new guarantees has its node taken by the aligned operator new, whose blocks
+/// the table, read on plain ones, does not bound: jemalloc rounds them up to
+/// their alignment, glibc may hand out up to 32 bytes beyond their class.
+template<typename C>
+concept hidden_nodes_bounded =
+    kTreeNodeBytes<typename C::value_type> <= BlockSizes::kTableLimit
+    && alignof(typename C::value_type) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+
 /// Whether a hash node keeps its key's hash: libstdc++ does when the hash is
 /// not marked fast (strings) or may throw (std::__cache_default). Other
-/// libraries: assumed kept, the larger node.
+/// libraries' hash containers do not compile (kBucketArrayAtHand).
 template<typename Key, typename Hash>
 inline constexpr bool kCachesHash =
 #if defined(__GLIBCXX__)
@@ -232,6 +239,22 @@ size_t elementsHeapBytes(const Range& r) {
         for (const auto& e : r) n += heapBytes(e);
         return n;
     }
+}
+
+/// The node blocks of a node container and what its elements own. Each node
+/// is read on its block where the iterator shows it; elsewhere, each weighs
+/// the most room a block of NodeBytes may take.
+template<size_t NodeBytes, typename Container>
+size_t nodesHeapBytes(const Container& c) {
+#if defined(__GLIBCXX__)
+    size_t n = 0;
+    for (auto it = c.begin(); it != c.end(); ++it) {
+        n += blockBytes(NodeBytes, nodeBlock(it)) + heapBytes(*it);
+    }
+    return n;
+#else
+    return c.size() * mostBlockBytes<NodeBytes>() + elementsHeapBytes(c);
+#endif
 }
 
 template<typename T>
@@ -269,6 +292,19 @@ size_t heapBytes(const T& v) {
         static_assert(unsupported<U>,
             "heapBytes: libstdc++'s debug mode (_GLIBCXX_DEBUG) hides where this "
             "container's blocks are; build without it");
+        return 0;
+    } else if constexpr (is_bit_vector<U> && !kBlocksAtHand) {
+        static_assert(unsupported<U>,
+            "heapBytes: outside libstdc++, a std::vector<bool>'s words are out of reach, "
+            "and their block may outgrow what relais can bound; hold the bits in a "
+            "std::vector<std::uint8_t>, or in a type whose memoryUsage() reports its room");
+        return 0;
+    } else if constexpr (is_ordered_node_container<U> && !kBlocksAtHand
+                         && !hidden_nodes_bounded<U>) {
+        static_assert(unsupported<U>,
+            "heapBytes: outside libstdc++, this container's nodes are out of reach, and "
+            "too large or too aligned for relais to bound their room; hold it in a type "
+            "whose memoryUsage() reports its room");
         return 0;
     } else if constexpr (is_spec<U, std::basic_string>) {
         // The characters are on the heap when they are not inside the object;

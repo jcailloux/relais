@@ -38,8 +38,13 @@ namespace jcailloux::relais::detail {
 //     before the entry exists, a key's node weighed from the key) weighs the
 //     class of its request. The classes up to kTableLimit are read once, on
 //     first use, into a table; beyond, such a block weighs its request;
-//   - the header in front of a block, which no allocator reports, is the one
-//     written rule (headerOf).
+//   - a block counted without its pointer (a tree node, where the standard
+//     library is not libstdc++) weighs the most room it may take: its class,
+//     and what the allocator may hand out beyond it (mostBytes). Only blocks
+//     up to kTableLimit have a class to bound;
+//   - the header in front of a block, which no allocator reports, and what an
+//     allocator may hand out beyond a class are the written rules (headerOf,
+//     mostBytes).
 // A block keeps its size for its whole life, and the table is frozen once
 // read: a block weighs the same from its allocation to its release.
 //
@@ -155,6 +160,20 @@ public:
         size_word_ = true;
         for (size_t i = 0; i < entries; ++i) size_word_ = size_word_ && table_[i] % 16 == kWord;
         for (size_t i = 0; i < entries; ++i) table_[i] += static_cast<uint32_t>(headerOf(table_[i]));
+
+#if !defined(__GLIBCXX__)
+        // Only libstdc++'s iterators show where a tree node is.
+        if (size_word_) {
+            RELAIS_LOG_DEBUG << "relais: this standard library does not show where the node of a "
+                                "std::map or std::set is; the L1 weighs each node at the most "
+                                "room its block may take: its class, plus "
+                             << kMostOverClass << " bytes under this allocator";
+        } else {
+            RELAIS_LOG_DEBUG << "relais: this standard library does not show where the node of a "
+                                "std::map or std::set is; the L1 weighs each node at the most "
+                                "room its block may take: its class under this allocator";
+        }
+#endif
     }
 
     /// The room a block of n requested bytes takes when the block is not at
@@ -172,6 +191,25 @@ public:
         size_t u = usable_(block);
         return u + headerOf(u);
     }
+
+    /// The most room a block of n requested bytes, n up to kTableLimit, may
+    /// take when the block is not at hand: its class and header, and what the
+    /// allocator may hand out beyond the class. 0 for no block.
+    ///
+    /// An allocator that keeps a size word in front of each block (glibc)
+    /// serves a request from a free block of a larger class, whole, when the
+    /// rest would be smaller than its least block: its blocks span multiples
+    /// of 16 bytes, the least 32, so the rest is then 16 (kMostOverClass). An
+    /// allocator that keeps its metadata out of the block (jemalloc, mimalloc)
+    /// takes each block from its class: no more.
+    [[nodiscard]] size_t mostBytes(size_t n) const noexcept {
+        if (n == 0) return 0;
+        return bytes(n) + (size_word_ ? kMostOverClass : 0);
+    }
+
+    /// The most bytes an allocator that keeps a size word hands out beyond a
+    /// request's class (mostBytes).
+    static constexpr size_t kMostOverClass = 16;
 
     /// The header in front of a block whose usable size is `usable`.
     ///
@@ -228,6 +266,15 @@ private:
 /// The room `block`, of n requested bytes, takes: read on the block.
 [[nodiscard]] inline size_t blockBytes(size_t n, const void* block) noexcept {
     return BlockSizes::process().bytes(n, block);
+}
+
+/// The most room a block of N requested bytes may take when the block is
+/// counted without being at hand (BlockSizes::mostBytes).
+template<size_t N>
+[[nodiscard]] inline size_t mostBlockBytes() noexcept {
+    static_assert(N <= BlockSizes::kTableLimit,
+                  "mostBlockBytes: a block beyond the table has no class to bound");
+    return BlockSizes::process().mostBytes(N);
 }
 
 }  // namespace jcailloux::relais::detail
