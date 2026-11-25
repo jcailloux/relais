@@ -311,6 +311,9 @@ if(RELAIS_BUILD_TESTS)
     relais_add_compile_fail_test(compile_fail_is_null_non_optional
         tests/compile_fail/is_null_non_optional.cpp
         "IS_NULL filter requires a std::optional member")
+    relais_add_compile_fail_test(compile_fail_heap_bytes_old_abi_string
+        tests/compile_fail/heap_bytes_old_abi_string.cpp
+        "heapBytes: under libstdc\\+\\+'s old ABI \\(_GLIBCXX_USE_CXX11_ABI=0\\), a std::string's")
     relais_add_compile_fail_test(compile_fail_heap_bytes_unsupported
         tests/compile_fail/heap_bytes_unsupported.cpp
         "heapBytes: no rule counts the heap this type owns")

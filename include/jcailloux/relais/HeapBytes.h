@@ -48,7 +48,9 @@ namespace jcailloux::relais::detail {
 //     (arithmetic types, enums, string_view, chrono types, PODs);
 //   - std::string: nothing while the characters fit in the object (short
 //     string optimization); on the heap, one block of capacity() characters
-//     plus the terminating null;
+//     plus the terminating null. Under libstdc++'s old ABI
+//     (_GLIBCXX_USE_CXX11_ABI=0), whose strings share their characters past a
+//     header inside the block, a string does not compile;
 //   - std::vector<T>: one array of exactly capacity() elements, plus what each
 //     element owns; std::vector<bool> packs bits in whole words, and capacity()
 //     counts those bits;
@@ -142,6 +144,16 @@ inline constexpr bool hidden_by_debug_mode =
 #if defined(_GLIBCXX_DEBUG)
     is_linked_node_container<T> || is_hashed_node_container<T> || is_spec<T, std::deque>
     || is_bit_vector<T>;
+#else
+    false;
+#endif
+
+/// Whether std::string is libstdc++'s old one (_GLIBCXX_USE_CXX11_ABI=0),
+/// which shares its characters, copied on write: they lie past a header
+/// inside their block, or in a static empty string, never at a block's start.
+inline constexpr bool kCopyOnWriteStrings =
+#if defined(_GLIBCXX_USE_CXX11_ABI) && _GLIBCXX_USE_CXX11_ABI == 0
+    true;
 #else
     false;
 #endif
@@ -384,6 +396,12 @@ size_t heapBytes(const T& v) {
         static_assert(unsupported<U>,
             "heapBytes: libstdc++'s debug mode (_GLIBCXX_DEBUG) hides where this "
             "container's blocks are; build without it");
+        return 0;
+    } else if constexpr (is_spec<U, std::basic_string> && kCopyOnWriteStrings) {
+        static_assert(unsupported<U>,
+            "heapBytes: under libstdc++'s old ABI (_GLIBCXX_USE_CXX11_ABI=0), a "
+            "std::string's characters lie past a header inside its block, or in no block, "
+            "where relais cannot read its room; build with the C++11 ABI");
         return 0;
     } else if constexpr (is_bit_vector<U> && !kBlocksAtHand) {
         static_assert(unsupported<U>,

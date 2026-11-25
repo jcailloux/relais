@@ -138,6 +138,7 @@
   - a type relais has no rule for (`std::shared_ptr`, another library's
     container…);
   - a container whose allocator is not `std::allocator` (`std::pmr`, a pool);
+  - a `std::string` under libstdc++'s old ABI (`_GLIBCXX_USE_CXX11_ABI=0`);
   - a `std::unordered_map` or `std::unordered_set` (and multi) whose hasher or
     key equality holds state;
   - under libstdc++'s debug mode (`_GLIBCXX_DEBUG`), a `std::map`, `std::set`,
