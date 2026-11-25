@@ -190,7 +190,8 @@ const void* bucketArray(const Container& c) {
 /// int padded to a word, and the parent, left and right links, four words in
 /// all; the value follows at its own alignment; the node is rounded to the
 /// stricter of the two alignments. libc++'s and MSVC's nodes hold the same
-/// three links and their color in less than four words: none is larger.
+/// three links and a color (MSVC's, a nil flag too) in less than four words:
+/// none is larger.
 template<typename V>
 inline constexpr size_t kTreeNodeBytes = roundUp(
     roundUp(4 * sizeof(void*), alignof(V)) + sizeof(V),
@@ -200,8 +201,9 @@ inline constexpr size_t kTreeNodeBytes = roundUp(
 /// standard library hides their blocks: each node within the table's classes,
 /// and taken by the plain operator new. A value aligned beyond what operator
 /// new guarantees has its node taken by the aligned operator new, whose blocks
-/// the table, read on plain ones, does not bound: jemalloc rounds them up to
-/// their alignment, glibc may hand out up to 32 bytes beyond their class.
+/// the table, read on plain ones, does not bound: mimalloc serves them from a
+/// larger class (a block of 320 bytes aligned to 32 takes 384), glibc before
+/// 2.38 may keep up to 32 bytes past their class.
 template<typename C>
 concept hidden_nodes_bounded =
     kTreeNodeBytes<typename C::value_type> <= BlockSizes::kTableLimit
