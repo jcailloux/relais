@@ -383,9 +383,9 @@ if(RELAIS_BUILD_TESTS)
     relais_add_test(test_relais_entry_layout  tests/relais/test_entry_layout.cpp        LABELS "relais;gdsf")
     target_link_options(test_relais_entry_layout PRIVATE -Wl,--wrap=malloc)
     # Follows every block of the process against the L1 ledger: linked with
-    # --wrap=malloc, --wrap=calloc and --wrap=free. No database.
+    # --wrap=malloc, --wrap=calloc, --wrap=realloc and --wrap=free. No database.
     relais_add_test(test_relais_ledger        tests/relais/test_ledger.cpp              DEFINITIONS RELAIS_BUILDING_TESTS "RELAIS_GDSF_ENABLED=1" LABELS "relais;gdsf;ledger")
-    target_link_options(test_relais_ledger PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free)
+    target_link_options(test_relais_ledger PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
     # The maintenance thread, against a registry entry of the test. No database.
     relais_add_test(test_relais_maintenance   tests/relais/test_maintenance.cpp         DEFINITIONS RELAIS_BUILDING_TESTS LABELS "relais;maintenance")
     # Returns from main while the maintenance thread sweeps: its own main, no

@@ -373,8 +373,19 @@ struct Reading {
     int64_t held = 0;
 };
 
+/// The blocks freed out of the wrappers' sight already reported, or made on
+/// purpose.
+size_t g_unseen_reported = 0;
+
 Reading readNow() {
     NotRecording quiet;
+    // A block freed out of the wrappers' sight would leave the room wrong:
+    // reported once each time more are found, so that a reading taken for
+    // each entry a sweep visits adds no assertion.
+    if (size_t unseen = ProcessBlocks::instance().unseenFrees(); unseen > g_unseen_reported) {
+        FAIL_CHECK("blocks freed out of the wrappers' sight: " << unseen);
+        g_unseen_reported = unseen;
+    }
     return {L1Ledger::sum(), ProcessBlocks::instance().room()};
 }
 
@@ -459,6 +470,78 @@ TEST_CASE("Ledger - a key's slot, as the score weighs it", "[ledger][slot]")
                                     + heapBytes(entry->value) + query_heap);
         found = {};
         emptyAll();
+    }
+}
+
+// =============================================================================
+// The record the balance is read against
+// =============================================================================
+
+TEST_CASE("Ledger - the record follows every block a recording thread allocates", "[ledger][record]")
+{
+    using relais_test::blockRoom;
+    auto& record = ProcessBlocks::instance();
+    const size_t unseen = record.unseenFrees();
+
+    SECTION("[record] through realloc: the block it gives back, at its new room") {
+        void* p = nullptr;
+        {
+            Recording recording;
+            p = std::malloc(100);
+        }
+        REQUIRE(p != nullptr);
+        CHECK(record.roomOf(p) == blockRoom(p));
+
+        void* old = p;
+        {
+            Recording recording;
+            p = std::realloc(p, 100'000);  // moved, or grown where it is
+        }
+        REQUIRE(p != nullptr);
+        CHECK(record.roomOf(p) == blockRoom(p));
+        if (p != old) CHECK(record.roomOf(old) == 0);
+
+        if (relais_test::testMalloc() != relais_test::TestMalloc::Sanitizer) {
+            // A request no allocator serves (a sanitizer would abort): the
+            // block stays as it is, on the record.
+            volatile size_t too_large = PTRDIFF_MAX;
+            CHECK(std::realloc(p, too_large) == nullptr);
+            CHECK(record.roomOf(p) == blockRoom(p));
+        }
+
+        // Resized by a thread that does not record: off the record.
+        old = p;
+        p = std::realloc(p, 50);
+        REQUIRE(p != nullptr);
+        CHECK(record.roomOf(p) == 0);
+        CHECK(record.roomOf(old) == 0);
+        std::free(p);
+        CHECK(record.unseenFrees() == unseen);
+    }
+
+    SECTION("[record] a block freed out of the wrappers' sight is counted") {
+        void* p = nullptr;
+        {
+            Recording recording;
+            p = std::malloc(64);
+        }
+        __real_free(p);
+        void* q = nullptr;
+        {
+            Recording recording;
+            q = std::malloc(64);
+        }
+        if (q != p) {
+            (void)record.freed(p);  // the block freed on purpose, off the record
+            std::free(q);
+            SUCCEED("this allocator does not hand the address back at once");
+            return;
+        }
+        CHECK(record.unseenFrees() == unseen + 1);
+        CHECK(record.roomOf(q) == blockRoom(q));  // the new block's room
+        g_unseen_reported = record.unseenFrees();  // made on purpose
+        std::free(q);
+        CHECK(record.roomOf(q) == 0);
     }
 }
 

@@ -4,12 +4,13 @@
 // Follows, for the whole process, each block a recording thread allocates,
 // until any thread frees it, and the room these blocks take: include in
 // exactly one translation unit of an executable linked with
-// -Wl,--wrap=malloc,--wrap=calloc,--wrap=free. Every malloc, calloc and free
-// called from the executable's own code passes through the wrappers below,
-// the header-only epoch pool and parlay included (the compiler turns a malloc
-// followed by a memset to zero into a calloc); so does every operator new and
-// delete, replaced here to call them. The over-aligned forms are not replaced: they
-// stay invisible (thread-specific counters, the pools' per-thread arrays).
+// -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free. Every malloc,
+// calloc, realloc and free called from the executable's own code passes
+// through the wrappers below, the header-only epoch pool and parlay included
+// (the compiler turns a malloc followed by a memset to zero into a calloc);
+// so does every operator new and delete, replaced here to call them. The
+// over-aligned forms are not replaced: they stay invisible (thread-specific
+// counters, the pools' per-thread arrays).
 
 #include <atomic>
 #include <cstddef>
@@ -27,6 +28,7 @@
 
 extern "C" void* __real_malloc(size_t n);
 extern "C" void* __real_calloc(size_t count, size_t n);
+extern "C" void* __real_realloc(void* p, size_t n);
 extern "C" void __real_free(void* p);
 
 namespace relais_test {
@@ -74,16 +76,25 @@ public:
     void allocated(void* p) {
         size_t room = blockRoom(p);
         std::lock_guard lock(mu_);
-        live_.emplace(p, room);
+        auto [it, added] = live_.emplace(p, room);
+        if (!added) {
+            // The address is handed out again while its block is still on
+            // the record: that block was freed out of the wrappers' sight.
+            ++unseen_frees_;
+            room_ -= static_cast<int64_t>(it->second);
+            it->second = room;
+        }
         room_ += static_cast<int64_t>(room);
     }
 
-    void freed(void* p) {
+    /// Forgets `p`, if recorded: whether it was.
+    bool freed(void* p) {
         std::lock_guard lock(mu_);
         auto it = live_.find(p);
-        if (it == live_.end()) return;
+        if (it == live_.end()) return false;
         room_ -= static_cast<int64_t>(it->second);
         live_.erase(it);
+        return true;
     }
 
     /// The room the recorded blocks still alive take.
@@ -92,10 +103,24 @@ public:
         return room_;
     }
 
+    /// The room recorded for the block at `p`: 0 when it is not on the record.
+    [[nodiscard]] size_t roomOf(const void* p) {
+        std::lock_guard lock(mu_);
+        auto it = live_.find(const_cast<void*>(p));
+        return it == live_.end() ? 0 : it->second;
+    }
+
     /// How many recorded blocks are still alive.
     [[nodiscard]] size_t count() {
         std::lock_guard lock(mu_);
         return live_.size();
+    }
+
+    /// How many recorded blocks were freed without passing through the
+    /// wrappers, as far as the record can tell: 0, or the room is wrong.
+    [[nodiscard]] size_t unseenFrees() {
+        std::lock_guard lock(mu_);
+        return unseen_frees_;
     }
 
 private:
@@ -103,6 +128,7 @@ private:
     std::unordered_map<void*, size_t, std::hash<void*>, std::equal_to<void*>,
                        UnrecordedAllocator<std::pair<void* const, size_t>>> live_;
     int64_t room_ = 0;
+    size_t unseen_frees_ = 0;
 };
 
 /// Records the calling thread's allocations for its lifetime.
@@ -144,6 +170,23 @@ extern "C" void* __wrap_calloc(size_t count, size_t n) {
     void* p = __real_calloc(count, n);
     if (p != nullptr && relais_test::tl_recording) relais_test::ProcessBlocks::instance().allocated(p);
     return p;
+}
+
+extern "C" void* __wrap_realloc(void* p, size_t n) {
+    // The block is forgotten before it is resized: once realloc frees it,
+    // another thread may be handed its address, and record it.
+    const bool recorded = p != nullptr && relais_test::g_recorded.load(std::memory_order_relaxed)
+                          && relais_test::ProcessBlocks::instance().freed(p);
+    void* q = __real_realloc(p, n);
+    if (q == nullptr) {
+        // Failed, the block still alive; or a request of 0 bytes, which
+        // glibc serves by freeing it.
+        if (recorded && n != 0) relais_test::ProcessBlocks::instance().allocated(p);
+        return q;
+    }
+    // A block resized where it is takes a new room: recorded again.
+    if (relais_test::tl_recording) relais_test::ProcessBlocks::instance().allocated(q);
+    return q;
 }
 
 extern "C" void __wrap_free(void* p) {
