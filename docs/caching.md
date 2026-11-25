@@ -82,16 +82,26 @@ To bound L1 by *memory*, build with `-DRELAIS_GDSF_ENABLED=1` and set
 #### What the budget counts
 
 The budget bounds **the bytes the L1 holds**. relais counts them itself, as it
-allocates and frees them, so the count is the same under glibc, jemalloc,
-mimalloc or any other allocator:
+allocates and frees them, each block at the room the allocator in use gives
+it: its size class, and the header glibc keeps in front of it. The method is
+the same under every allocator, and the bytes follow each one's classes: a
+block of 200 bytes takes 208 under glibc, 224 under jemalloc. relais counts:
 
-- entity entries and list pages, each block at the room it takes at the
-  allocator (its size class and header), until it is freed: an entry evicted
-  while a reader still holds it stays counted;
+- entity entries and list pages, until they are freed: an entry evicted while
+  a reader still holds it stays counted;
 - the hash table: its bucket arrays, overflow links, and the nodes of string or
   composite keys;
 - what the cache keeps beside its entries: the modifications tracked for list
   pages, and the bookkeeping of the reads and writes in flight.
+
+This needs an allocator that reports the room of its blocks. One that reports
+only the bytes each block requests leaves each block counted at them, below
+its room, and the L1 can then hold more than its budget. musl's malloc does: a
+block of 16 bytes is counted 16 and takes 32. So does mimalloc built in secure
+mode, the only build Alpine ships. relais logs a warning when a budget is set
+under such an allocator, or on a platform that reports no block's size. On
+Alpine, use jemalloc or a mimalloc built by default, or leave memory to spare
+beyond the budget.
 
 A miss read by `find()` that would take the L1 over the budget is served
 without being cached, and while the L1 holds more than the budget, the
