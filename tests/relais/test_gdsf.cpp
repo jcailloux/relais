@@ -70,6 +70,7 @@
 #include "fixtures/TestAllocator.h"
 #include "fixtures/GlibcFreeChunks.h"
 #include "fixtures/generated/TestOrderEntity.h"
+#include "fixtures/generated/TestSharedNoteEntity.h"
 #include <jcailloux/relais/WeighedFunction.h>
 #include <jcailloux/relais/cache/L1Ledger.h>
 
@@ -1690,6 +1691,7 @@ using jcailloux::relais::detail::blockBytes;
 using jcailloux::relais::detail::heapBytes;
 using TestOrderEntity = ::entity::generated::TestOrderEntity;
 using TestArrayRwEntity = ::entity::generated::TestArrayRwEntity;
+using TestSharedNoteEntity = ::entity::generated::TestSharedNoteEntity;
 using ItemPage = jcailloux::relais::list::ListWrapper<TestItemEntity>;
 
 // 40 characters: past libstdc++'s 15-character inline buffer, so on the heap
@@ -2424,6 +2426,19 @@ TEST_CASE("Entry bytes - a HeapBytes specialization weighs a type relais has no 
         MemoEntity memo;
         memo.text = kLong;
         CHECK(memo.memoryUsage() == sizeof(MemoEntity) + kLongBytes);
+    }
+
+    SECTION("[entry-bytes] on a generated entity's struct, it weighs a member that has no rule") {
+        // The generated count would refuse the std::shared_ptr: it is not
+        // compiled while the struct's specialization takes its place.
+        WeighRequests requests;
+        STATIC_REQUIRE(MappingCountsHeap<TestSharedNoteEntity::MappingType, relais_test::TestSharedNote>);
+        TestSharedNoteEntity note;
+        note.title = kLong;
+        CHECK(note.memoryUsage() == sizeof(TestSharedNoteEntity) + kLongBytes);
+        note.body = std::make_shared<std::string>(kLong);
+        CHECK(note.memoryUsage() == sizeof(TestSharedNoteEntity) + kLongBytes
+              + relais_test::kSharedStringBlock + kLongBytes);
     }
 
     SECTION("[entry-bytes] relais weighs its own types through it") {

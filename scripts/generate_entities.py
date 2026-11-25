@@ -806,6 +806,10 @@ class MappingGenerator:
             "#include <string_view>",
         ]
 
+        # heapBytes() is a template constrained on the struct
+        if self._heap_counted_members(entity):
+            lines.insert(0, "#include <concepts>")
+
         # Composite key needs <tuple> and <array>
         if a.is_composite:
             lines.append("#include <array>")
@@ -1306,22 +1310,27 @@ class MappingGenerator:
     # Glaze metadata (variable template inside Mapping)
     # =========================================================================
 
+    def _heap_counted_members(self, entity: ParsedEntity) -> list[DataMember]:
+        """The members heapBytes() counts: all but fundamental types and enums, which own nothing."""
+        a = entity.annotation
+        return [
+            m for m in entity.members
+            if m.inner_type not in self._FUNDAMENTAL_TYPES and not self._find_enum_mapping(a, m.name)
+        ]
+
     def _generate_heap_bytes(self, entity: ParsedEntity) -> list[str]:
         """Generate heapBytes() — the room the members' heap blocks take, for the L1 byte count.
 
         Every member is counted by jcailloux::relais::detail::heapBytes, json_field members
         included, except fundamental types and enums, which own nothing. A
-        member whose type heapBytes has no rule for does not compile, so none
-        is silently counted as 0.
+        member whose type heapBytes has no rule for does not compile where the
+        entity is weighed, so none is silently counted as 0.
+
+        A template, so that it is compiled only where relais weighs the entity
+        without a HeapBytes specialization of its struct: one takes its place,
+        and weighs a member that has no rule.
         """
-        a = entity.annotation
-        counted = []
-        for m in entity.members:
-            if m.inner_type in self._FUNDAMENTAL_TYPES:
-                continue
-            if self._find_enum_mapping(a, m.name):
-                continue
-            counted.append(f"d::heapBytes(s.{m.name})")
+        counted = [f"d::heapBytes(s.{m.name})" for m in self._heap_counted_members(entity)]
 
         struct_fqn = f"{entity.namespace}::{entity.class_name}" if entity.namespace else entity.class_name
         if not counted:
@@ -1329,7 +1338,8 @@ class MappingGenerator:
                 f"    static size_t heapBytes(const {struct_fqn}&) {{ return 0; }}",
             ]
         lines = [
-            f"    static size_t heapBytes(const {struct_fqn}& s) {{",
+            f"    template<std::same_as<{struct_fqn}> S>",
+            "    static size_t heapBytes(const S& s) {",
             "        namespace d = jcailloux::relais::detail;",
             f"        return {counted[0]}",
         ]
