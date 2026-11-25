@@ -131,21 +131,23 @@
 - **GDSF weighed some entities as lighter than they are.** Their size, which
   `Entity::memoryUsage()` reports, left out `json_field` members and the
   strings of a `text[]`, so a heavy entity was kept before lighter ones. Every
-  member now counts, at the room its blocks take (outside libstdc++, a tree
-  node at the most room its block may take). A member whose room relais can
-  neither read nor bound no longer compiles; hold it in a type whose
+  member now counts, at the room its blocks take (outside libstdc++, a tree or
+  list node at the most room its block may take). A member whose room relais
+  can neither read nor bound no longer compiles; hold it in a type whose
   `memoryUsage()` reports its size and the room of its heap. Such a member is:
-  - a type relais has no rule for (`std::list`, `std::deque`…);
+  - a type relais has no rule for (`std::shared_ptr`, another library's
+    container…);
   - a container whose allocator is not `std::allocator` (`std::pmr`, a pool);
   - a `std::unordered_map` or `std::unordered_set` (and multi) whose hasher or
     key equality holds state;
   - under libstdc++'s debug mode (`_GLIBCXX_DEBUG`), a `std::map`, `std::set`,
-    `std::unordered_map` or `std::unordered_set` (and multi), or a
-    `std::vector<bool>`;
+    `std::unordered_map` or `std::unordered_set` (and multi), a `std::list`,
+    `std::forward_list`, `std::deque` or `std::vector<bool>`;
   - under a standard library other than libstdc++, a `std::unordered_map`,
-    `std::unordered_set` (and multi) or `std::vector<bool>`, or a `std::map` or
-    `std::set` (and multi) whose node is over 16 KiB or whose value is aligned
-    beyond `operator new`'s default.
+    `std::unordered_set` (and multi), `std::deque` or `std::vector<bool>`, or a
+    `std::map`, `std::set` (and multi), `std::list` or `std::forward_list` whose
+    node is over 16 KiB or whose value is aligned beyond `operator new`'s
+    default.
 - **`purge()` could race with a concurrent sweep**, and a list page then served
   a stale result until its `l1_ttl`. It now waits for the sweep in progress.
 - **A list page, or an entity's copy after an uncertain write, could be served

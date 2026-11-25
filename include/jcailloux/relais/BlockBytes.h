@@ -39,10 +39,10 @@ namespace jcailloux::relais::detail {
 //     before the entry exists, a key's node weighed from the key) weighs the
 //     class of its request. The classes up to kTableLimit are read once, on
 //     first use, into a table; beyond, such a block weighs its request;
-//   - a block counted without its pointer (a tree node, where the standard
-//     library is not libstdc++) weighs the most room it may take: its class,
-//     and what the allocator may hand out beyond it (mostBytes). Only blocks
-//     up to kTableLimit have a class to bound;
+//   - a block counted without its pointer (a tree or list node, where the
+//     standard library is not libstdc++) weighs the most room it may take:
+//     its class, and what the allocator may hand out beyond it (mostBytes).
+//     Only blocks up to kTableLimit have a class to bound;
 //   - the header in front of a block, which no allocator reports, and what an
 //     allocator may hand out beyond a class are the written rules (headerOf,
 //     mostBytes).
@@ -178,16 +178,16 @@ public:
         for (size_t i = 0; i < entries; ++i) table_[i] += static_cast<uint32_t>(headerOf(table_[i]));
 
 #if !defined(__GLIBCXX__)
-        // Only libstdc++'s iterators show where a tree node is.
+        // Only libstdc++'s iterators show where a tree or list node is.
         if (size_word_) {
             RELAIS_LOG_DEBUG << "relais: this standard library does not show where the node of a "
-                                "std::map or std::set is; the L1 weighs each node at the most "
-                                "room its block may take: its class, plus "
+                                "std::map, std::set or std::list is; the L1 weighs each node at "
+                                "the most room its block may take: its class, plus "
                              << kMostOverClass << " bytes under this allocator";
         } else {
             RELAIS_LOG_DEBUG << "relais: this standard library does not show where the node of a "
-                                "std::map or std::set is; the L1 weighs each node at the most "
-                                "room its block may take: its class under this allocator";
+                                "std::map, std::set or std::list is; the L1 weighs each node at "
+                                "the most room its block may take: its class under this allocator";
         }
 #endif
     }

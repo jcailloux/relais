@@ -1,9 +1,9 @@
 // heapBytes as relais builds it under a standard library other than
-// libstdc++ (OtherStandardLibrary.h): a tree node, whose block such a library
-// does not show, weighs the most room its block may take. Checked against the
-// blocks libstdc++'s containers really hold, under each allocator the tests
-// run with. An executable of its own: no other translation unit of it
-// includes relais.
+// libstdc++ (OtherStandardLibrary.h): a tree or list node, whose block such a
+// library does not show, weighs the most room its block may take. Checked
+// against the blocks libstdc++'s containers really hold, under each allocator
+// the tests run with. An executable of its own: no other translation unit of
+// it includes relais.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -27,13 +27,13 @@ using relais_test::testMalloc;
 // 40 characters: on the heap, in one block of 41 bytes.
 const std::string kLong(40, 'x');
 
-/// The most room the process's table weighs the node of a V at.
-template<typename V>
+/// The most room the process's table weighs a node of the container C at.
+template<typename C>
 size_t mostNode() {
-    return BlockSizes::process().mostBytes(hb::kTreeNodeBytes<V>);
+    return BlockSizes::process().mostBytes(hb::kNodeBytesOf<C, typename C::value_type>);
 }
 
-/// What the elements of a tree container own, read on their blocks.
+/// What the elements of a node container own, read on their blocks.
 template<typename C>
 size_t ownedByElements(const C& c) {
     size_t n = 0;
@@ -62,9 +62,15 @@ std::pair<size_t, size_t> heldAndCounted(const T& v) {
     return builtAndCounted([&] { return T(v); });
 }
 
-/// A node of exactly the table's limit, and one byte past it.
+/// A tree node of exactly the table's limit, and one byte past it.
 using AtTheLimit = std::array<char, BlockSizes::kTableLimit - 4 * sizeof(void*)>;
 using PastTheLimit = std::array<char, BlockSizes::kTableLimit - 4 * sizeof(void*) + 1>;
+
+/// The same for a list node, and a forward list node.
+using AtTheListLimit = std::array<char, BlockSizes::kTableLimit - 2 * sizeof(void*)>;
+using PastTheListLimit = std::array<char, BlockSizes::kTableLimit - 2 * sizeof(void*) + 1>;
+using AtTheForwardListLimit = std::array<char, BlockSizes::kTableLimit - sizeof(void*)>;
+using PastTheForwardListLimit = std::array<char, BlockSizes::kTableLimit - sizeof(void*) + 1>;
 
 /// Aligned beyond what operator new guarantees.
 struct alignas(2 * __STDCPP_DEFAULT_NEW_ALIGNMENT__) Overaligned {
@@ -79,7 +85,7 @@ void captureLog(jcailloux::relais::log::Level, const char* msg, size_t len) {
 
 }  // namespace
 
-TEST_CASE("Heap bytes, another standard library - a tree node weighs the most room its block may take",
+TEST_CASE("Heap bytes, another standard library - a tree or list node weighs the most room its block may take",
           "[entry-bytes][block-bytes]")
 {
     STATIC_REQUIRE_FALSE(hb::kBlocksAtHand);
@@ -91,28 +97,50 @@ TEST_CASE("Heap bytes, another standard library - a tree node weighs the most ro
         STATIC_REQUIRE(alignof(long double) == __STDCPP_DEFAULT_NEW_ALIGNMENT__);
         STATIC_REQUIRE(hb::hidden_nodes_bounded<std::set<long double>>);
         STATIC_REQUIRE_FALSE(hb::hidden_nodes_bounded<std::set<Overaligned>>);
+
+        STATIC_REQUIRE(hb::kListNodeBytes<AtTheListLimit> == BlockSizes::kTableLimit);
+        STATIC_REQUIRE(hb::hidden_nodes_bounded<std::list<AtTheListLimit>>);
+        STATIC_REQUIRE_FALSE(hb::hidden_nodes_bounded<std::list<PastTheListLimit>>);
+        STATIC_REQUIRE(hb::kForwardListNodeBytes<AtTheForwardListLimit> == BlockSizes::kTableLimit);
+        STATIC_REQUIRE(hb::hidden_nodes_bounded<std::forward_list<AtTheForwardListLimit>>);
+        STATIC_REQUIRE_FALSE(hb::hidden_nodes_bounded<std::forward_list<PastTheForwardListLimit>>);
+        STATIC_REQUIRE(hb::hidden_nodes_bounded<std::list<long double>>);
+        STATIC_REQUIRE_FALSE(hb::hidden_nodes_bounded<std::list<Overaligned>>);
+        STATIC_REQUIRE_FALSE(hb::hidden_nodes_bounded<std::forward_list<Overaligned>>);
     }
 
     SECTION("[entry-bytes] each node at the most room of its class, each element read on its blocks") {
         std::map<int32_t, int32_t> ints{{1, 1}, {2, 2}, {3, 3}};
-        CHECK(heapBytes(ints) == 3 * mostNode<std::pair<const int32_t, int32_t>>());
+        CHECK(heapBytes(ints) == 3 * mostNode<decltype(ints)>());
 
         std::set<char> chars{'a', 'b'};
-        CHECK(heapBytes(chars) == 2 * mostNode<char>());
+        CHECK(heapBytes(chars) == 2 * mostNode<decltype(chars)>());
 
         std::multiset<long double> wide{1.0L, 1.0L};
-        CHECK(heapBytes(wide) == 2 * mostNode<long double>());
+        CHECK(heapBytes(wide) == 2 * mostNode<decltype(wide)>());
 
         std::multimap<std::string, std::string> strings{{kLong, kLong}, {kLong, "a"}};
         REQUIRE(ownedByElements(strings) > 0);
-        CHECK(heapBytes(strings) == 2 * mostNode<std::pair<const std::string, std::string>>()
-                                    + ownedByElements(strings));
+        CHECK(heapBytes(strings) == 2 * mostNode<decltype(strings)>() + ownedByElements(strings));
 
         std::set<AtTheLimit> edge;
         edge.insert(AtTheLimit{});
-        CHECK(heapBytes(edge) == mostNode<AtTheLimit>());
+        CHECK(heapBytes(edge) == mostNode<decltype(edge)>());
 
         CHECK(heapBytes(std::map<int32_t, int32_t>{}) == 0);
+
+        std::list<int32_t> list{1, 2, 3};
+        CHECK(heapBytes(list) == 3 * mostNode<decltype(list)>());
+
+        std::forward_list<std::string> forward{kLong, "a"};
+        REQUIRE(ownedByElements(forward) > 0);
+        CHECK(heapBytes(forward) == 2 * mostNode<decltype(forward)>() + ownedByElements(forward));
+
+        std::list<AtTheListLimit> listEdge(1);
+        CHECK(heapBytes(listEdge) == mostNode<decltype(listEdge)>());
+
+        CHECK(heapBytes(std::list<int32_t>{}) == 0);
+        CHECK(heapBytes(std::forward_list<int32_t>{}) == 0);
     }
 
     SECTION("[block-bytes] never under the blocks a copy holds") {
@@ -135,6 +163,12 @@ TEST_CASE("Heap bytes, another standard library - a tree node weighs the most ro
         std::set<AtTheLimit> edge;
         edge.insert(AtTheLimit{});
         check(edge, 1);
+        check(std::list<int32_t>{1, 2, 3}, 3);
+        check(std::list<long double>{1.0L, 2.0L}, 2);
+        check(std::list<std::string>{kLong, "a"}, 2);
+        check(std::forward_list<char>{'a', 'b', 'c'}, 3);
+        check(std::forward_list<std::string>{kLong, "a"}, 2);
+        check(std::list<AtTheListLimit>(1), 1);
     }
 
     SECTION("[block-bytes] a node glibc serves whole, 16 bytes over its class, weighs no less") {
@@ -186,7 +220,7 @@ TEST_CASE("Heap bytes, another standard library - the table's read says how a no
     auto sizes = std::make_unique<BlockSizes>(jcailloux::relais::detail::kMallocProbe);
     log::setCallback(previous);
 
-    CHECK(tl_logged.find("node of a std::map or std::set") != std::string::npos);
+    CHECK(tl_logged.find("node of a std::map, std::set or std::list") != std::string::npos);
     if (testMalloc() == TestMalloc::Glibc) {
         REQUIRE(sizes->hasSizeWord());
         CHECK(tl_logged.find("its class, plus 16 bytes") != std::string::npos);

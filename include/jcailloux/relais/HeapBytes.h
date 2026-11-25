@@ -6,7 +6,10 @@
 #include <climits>
 #include <cstddef>
 #include <cstring>
+#include <deque>
+#include <forward_list>
 #include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,8 +39,8 @@ namespace jcailloux::relais::detail {
 // (BlockBytes.h). The value's blocks never change while it is cached, so it
 // weighs the same for its whole life. The node layouts are libstdc++'s, the
 // reference toolchain, whose iterators show where each node is. Another
-// standard library hides it: a tree node then weighs the most room its block
-// may take (BlockSizes::mostBytes), at a size no smaller than its own. The
+// standard library hides it: a tree or list node then weighs the most room its
+// block may take (BlockSizes::mostBytes), at a size no smaller than its own. The
 // tests check every rule against the blocks a copy of the value really holds,
 // and the bytes each rule requests against a hand count, so a change in any of
 // them shows up.
@@ -56,7 +59,12 @@ namespace jcailloux::relais::detail {
 //     aggregate, or a glz::meta object listing its data members);
 //   - a type with memoryUsage(), which reports sizeof plus its heap (entities,
 //     list pages): memoryUsage() - sizeof;
-//   - std::map, std::set (and multi): one node block per element;
+//   - std::map, std::set (and multi), std::list, std::forward_list: one node
+//     block per element;
+//   - std::deque: its map, an array of buffer addresses, and its buffers,
+//     each of a fixed count of elements. libstdc++ keeps the buffers from the
+//     first element's to the one past the last's, and frees the others: an
+//     empty deque still holds its map and one buffer;
 //   - std::unordered_map, std::unordered_set (and multi): one node block per
 //     element, plus the bucket array, read on its block. Only libstdc++'s hash
 //     table shows where the array is, and only when its hasher and key
@@ -69,9 +77,10 @@ namespace jcailloux::relais::detail {
 // std::allocator and operator new: a container with any other allocator
 // (std::pmr, a pool) does not compile, as its blocks may not come from malloc.
 // Nor does a container whose blocks libstdc++'s debug mode (_GLIBCXX_DEBUG)
-// hides: a node container, or a std::vector<bool>. Nor, under another standard
-// library, a block hidden and too large to bound: a std::vector<bool>'s words,
-// and a tree node too large or too aligned (hidden_nodes_bounded).
+// hides: a node container, a std::deque, or a std::vector<bool>. Nor, under
+// another standard library, a block hidden that relais cannot bound: a
+// std::vector<bool>'s words, a std::deque's map and buffers, and a tree or list
+// node too large or too aligned (hidden_nodes_bounded).
 // Any other type does not compile: a member is never silently counted as 0,
 // nor a container whose allocator already counts its blocks counted twice.
 
@@ -94,6 +103,16 @@ inline constexpr bool is_ordered_node_container =
     || is_spec<T, std::set> || is_spec<T, std::multiset>;
 
 template<typename T>
+inline constexpr bool is_list_node_container =
+    is_spec<T, std::list> || is_spec<T, std::forward_list>;
+
+/// The containers that hold each element in a node block whose address only
+/// their iterators show: trees and lists.
+template<typename T>
+inline constexpr bool is_linked_node_container =
+    is_ordered_node_container<T> || is_list_node_container<T>;
+
+template<typename T>
 inline constexpr bool is_hashed_node_container =
     is_spec<T, std::unordered_map> || is_spec<T, std::unordered_multimap>
     || is_spec<T, std::unordered_set> || is_spec<T, std::unordered_multiset>;
@@ -104,8 +123,8 @@ template<typename Alloc> inline constexpr bool is_bit_vector<std::vector<bool, A
 /// The containers heapBytes has a rule for: their allocator makes their blocks.
 template<typename T>
 inline constexpr bool is_allocating_container =
-    is_spec<T, std::basic_string> || is_spec<T, std::vector>
-    || is_ordered_node_container<T> || is_hashed_node_container<T>;
+    is_spec<T, std::basic_string> || is_spec<T, std::vector> || is_spec<T, std::deque>
+    || is_linked_node_container<T> || is_hashed_node_container<T>;
 
 /// A container whose blocks come from malloc, which reports their room:
 /// std::allocator takes them from operator new, which takes them from malloc.
@@ -115,12 +134,14 @@ template<typename T>
 concept takes_from_malloc = is_spec<typename T::allocator_type, std::allocator>;
 
 /// The containers whose blocks libstdc++'s debug mode (_GLIBCXX_DEBUG) hides:
-/// its iterators wrap the ones that hold a node's or a word's address, and its
-/// hash table puts its own bookkeeping where the bucket array's address was.
+/// its iterators wrap the ones that hold a node's, a word's or a buffer's
+/// address, and its hash table and deque put their own bookkeeping where the
+/// bucket array's and the map's addresses were.
 template<typename T>
 inline constexpr bool hidden_by_debug_mode =
 #if defined(_GLIBCXX_DEBUG)
-    is_ordered_node_container<T> || is_hashed_node_container<T> || is_bit_vector<T>;
+    is_linked_node_container<T> || is_hashed_node_container<T> || is_spec<T, std::deque>
+    || is_bit_vector<T>;
 #else
     false;
 #endif
@@ -137,8 +158,20 @@ constexpr size_t roundUp(size_t n, size_t align) {
     return (n + align - 1) / align * align;
 }
 
-/// Whether the standard library shows where a node's block is, and a
-/// std::vector<bool>'s words: libstdc++'s iterators hold their addresses.
+/// Where the value starts in a node whose base takes `Words` words: at the
+/// value's own alignment past them.
+template<size_t Words, typename V>
+inline constexpr size_t kNodeValueOffset = roundUp(Words * sizeof(void*), alignof(V));
+
+/// A node whose base takes `Words` words, then the value; the node is rounded
+/// to the stricter of the two alignments.
+template<size_t Words, typename V>
+inline constexpr size_t kNodeBytes = roundUp(
+    kNodeValueOffset<Words, V> + sizeof(V), std::max(alignof(void*), alignof(V)));
+
+/// Whether the standard library shows where a node's block is, a
+/// std::vector<bool>'s words and a std::deque's blocks: libstdc++'s iterators
+/// hold their addresses, and its deque keeps its map's at its start.
 inline constexpr bool kBlocksAtHand =
 #if defined(__GLIBCXX__)
     true;
@@ -154,13 +187,36 @@ const void* bitWords(const std::vector<bool, Alloc>& v) {
     return v.begin()._M_p;
 }
 
-/// The block of the node a container's iterator stands on: libstdc++'s tree
-/// and hash iterators hold the node's address, and the node's links come first
-/// in its block.
-template<typename It>
+/// The block of the node the iterator `it` of a Container stands on:
+/// libstdc++'s tree, list and hash iterators hold the node's address, and the
+/// node's links come first in its block. A forward list's iterator keeps it
+/// private (from GCC 15): its node starts one link before the value.
+template<typename Container, typename It>
 const void* nodeBlock(const It& it) {
-    if constexpr (requires { it._M_node; }) return it._M_node;
-    else return it._M_cur;
+    if constexpr (is_spec<Container, std::forward_list>) {
+        using V = typename Container::value_type;
+        return reinterpret_cast<const char*>(std::addressof(*it)) - kNodeValueOffset<1, V>;
+    } else if constexpr (requires { it._M_node; }) {
+        return it._M_node;
+    } else {
+        return it._M_cur;
+    }
+}
+
+/// A std::deque's map: the block of its buffers' addresses, and how many
+/// addresses it has room for. libstdc++'s deque keeps both, in that order, at
+/// its start when its allocator is empty, as std::allocator is.
+struct DequeMap {
+    const void* block;
+    size_t size;
+};
+
+template<typename Deque>
+DequeMap dequeMap(const Deque& d) {
+    DequeMap map;
+    std::memcpy(&map.block, &d, sizeof map.block);
+    std::memcpy(&map.size, reinterpret_cast<const char*>(&d) + sizeof map.block, sizeof map.size);
+    return map;
 }
 #endif
 
@@ -188,25 +244,38 @@ const void* bucketArray(const Container& c) {
 
 /// A red-black tree node (std::_Rb_tree_node): its base holds the color, an
 /// int padded to a word, and the parent, left and right links, four words in
-/// all; the value follows at its own alignment; the node is rounded to the
-/// stricter of the two alignments. libc++'s and MSVC's nodes hold the same
-/// three links and a color (MSVC's, a nil flag too) in less than four words:
-/// none is larger.
+/// all. libc++'s and MSVC's nodes hold the same three links and a color
+/// (MSVC's, a nil flag too) in less than four words: none is larger.
 template<typename V>
-inline constexpr size_t kTreeNodeBytes = roundUp(
-    roundUp(4 * sizeof(void*), alignof(V)) + sizeof(V),
-    std::max(alignof(void*), alignof(V)));
+inline constexpr size_t kTreeNodeBytes = kNodeBytes<4, V>;
 
-/// Whether the most room a tree container's nodes may take is known when the
-/// standard library hides their blocks: each node within the table's classes,
-/// and taken by the plain operator new. A value aligned beyond what operator
-/// new guarantees has its node taken by the aligned operator new, whose blocks
-/// the table, read on plain ones, does not bound: mimalloc serves them from a
-/// larger class (a block of 320 bytes aligned to 32 takes 384), glibc before
-/// 2.38 may keep up to 32 bytes past their class.
+/// A list node (std::_List_node): its base holds the next and previous links.
+/// libc++'s and MSVC's hold the same two links, then the value.
+template<typename V>
+inline constexpr size_t kListNodeBytes = kNodeBytes<2, V>;
+
+/// A forward list node (std::_Fwd_list_node): its base holds the next link.
+/// libc++'s and MSVC's hold the same link, then the value.
+template<typename V>
+inline constexpr size_t kForwardListNodeBytes = kNodeBytes<1, V>;
+
+/// The node of a value V in the linked node container C.
+template<typename C, typename V>
+inline constexpr size_t kNodeBytesOf =
+    is_ordered_node_container<C> ? kTreeNodeBytes<V>
+    : is_spec<C, std::list> ? kListNodeBytes<V>
+    : kForwardListNodeBytes<V>;
+
+/// Whether the most room a tree or list container's nodes may take is known
+/// when the standard library hides their blocks: each node within the table's
+/// classes, and taken by the plain operator new. A value aligned beyond what
+/// operator new guarantees has its node taken by the aligned operator new,
+/// whose blocks the table, read on plain ones, does not bound: mimalloc serves
+/// them from a larger class (a block of 320 bytes aligned to 32 takes 384),
+/// glibc before 2.38 may keep up to 32 bytes past their class.
 template<typename C>
 concept hidden_nodes_bounded =
-    kTreeNodeBytes<typename C::value_type> <= BlockSizes::kTableLimit
+    kNodeBytesOf<C, typename C::value_type> <= BlockSizes::kTableLimit
     && alignof(typename C::value_type) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__;
 
 /// Whether a hash node keeps its key's hash: libstdc++ does when the hash is
@@ -251,13 +320,34 @@ size_t nodesHeapBytes(const Container& c) {
 #if defined(__GLIBCXX__)
     size_t n = 0;
     for (auto it = c.begin(); it != c.end(); ++it) {
-        n += blockBytes(NodeBytes, nodeBlock(it)) + heapBytes(*it);
+        n += blockBytes(NodeBytes, nodeBlock<Container>(it)) + heapBytes(*it);
     }
     return n;
 #else
-    return c.size() * mostBlockBytes<NodeBytes>() + elementsHeapBytes(c);
+    // A std::forward_list has no size(): its nodes are counted.
+    const auto nodes = static_cast<size_t>(std::ranges::distance(c));
+    return nodes * mostBlockBytes<NodeBytes>() + elementsHeapBytes(c);
 #endif
 }
+
+#if defined(__GLIBCXX__)
+/// The blocks of a std::deque and what its elements own: its map, of
+/// map.size addresses, and a buffer for each slot from the first element's to
+/// the one past the last's, each of the count of elements its iterator puts
+/// in a buffer. libstdc++ gives each deque a map, even an empty or moved-from
+/// one.
+template<typename Deque>
+size_t dequeHeapBytes(const Deque& d) {
+    using Iterator = typename Deque::const_iterator;
+    const DequeMap map = dequeMap(d);
+    const size_t buffer = Iterator::_S_buffer_size() * sizeof(typename Deque::value_type);
+    size_t n = blockBytes(map.size * sizeof(void*), map.block);
+    for (auto slot = d.begin()._M_node; slot <= d.end()._M_node; ++slot) {
+        n += blockBytes(buffer, *slot);
+    }
+    return n + elementsHeapBytes(d);
+}
+#endif
 
 template<typename T>
 inline constexpr bool members_are_fields = [] {
@@ -301,12 +391,18 @@ size_t heapBytes(const T& v) {
             "and their block may outgrow what relais can bound; hold the bits in a "
             "std::vector<std::uint8_t>, or in a type whose memoryUsage() reports its room");
         return 0;
-    } else if constexpr (is_ordered_node_container<U> && !kBlocksAtHand
+    } else if constexpr (is_linked_node_container<U> && !kBlocksAtHand
                          && !hidden_nodes_bounded<U>) {
         static_assert(unsupported<U>,
             "heapBytes: outside libstdc++, this container's nodes are out of reach, and "
             "too large or too aligned for relais to bound their room; hold it in a type "
             "whose memoryUsage() reports its room");
+        return 0;
+    } else if constexpr (is_spec<U, std::deque> && !kBlocksAtHand) {
+        static_assert(unsupported<U>,
+            "heapBytes: outside libstdc++, a std::deque's map and buffers are out of reach, "
+            "and its map keeps the size it grew to, which relais cannot bound; hold the "
+            "elements in a std::vector, or in a type whose memoryUsage() reports its room");
         return 0;
     } else if constexpr (is_spec<U, std::basic_string>) {
         // The characters are on the heap when they are not inside the object;
@@ -326,6 +422,8 @@ size_t heapBytes(const T& v) {
             return blockBytes(v.capacity() * sizeof(typename U::value_type), v.data())
                 + elementsHeapBytes(v);
         }
+    } else if constexpr (is_spec<U, std::deque>) {
+        return dequeHeapBytes(v);
     } else if constexpr (is_std_array<U>) {
         return elementsHeapBytes(v);
     } else if constexpr (is_spec<U, std::optional>) {
@@ -345,8 +443,8 @@ size_t heapBytes(const T& v) {
         return heapBytes(v.first) + heapBytes(v.second);
     } else if constexpr (is_spec<U, std::tuple>) {
         return std::apply([](const auto&... e) { return (size_t{0} + ... + heapBytes(e)); }, v);
-    } else if constexpr (is_ordered_node_container<U>) {
-        return nodesHeapBytes<kTreeNodeBytes<typename U::value_type>>(v);
+    } else if constexpr (is_linked_node_container<U>) {
+        return nodesHeapBytes<kNodeBytesOf<U, typename U::value_type>>(v);
     } else if constexpr (is_hashed_node_container<U>) {
         static_assert(kBucketArrayAtHand<U>,
             "heapBytes: this hash container's bucket array is out of reach (a standard "

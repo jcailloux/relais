@@ -42,7 +42,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <forward_list>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <set>
@@ -2005,6 +2008,29 @@ TEST_CASE("Entry bytes - heapBytes names every block a value owns, at its reques
         CHECK(makePage("c1").memoryUsage() == sizeof(ItemPage) + items);  // inline cursor
     }
 
+    SECTION("[entry-bytes] lists: one node per element, its links then its value") {
+        // Two links, then the string; one link, then the integer.
+        CHECK(heapBytes(std::list<std::string>{kLong, "a"})
+              == 2 * (2 * sizeof(void*) + sizeof(std::string)) + kLongBytes);
+        CHECK(heapBytes(std::forward_list<int64_t>{1, 2, 3}) == 3 * (sizeof(void*) + sizeof(int64_t)));
+        CHECK(heapBytes(std::list<std::string>{}) == 0);
+        CHECK(heapBytes(std::forward_list<std::string>{}) == 0);
+    }
+
+#if defined(__GLIBCXX__)
+    SECTION("[entry-bytes] deque: its map, and a buffer per slot from the first element's to the one past the last") {
+        // libstdc++'s map starts with room for 8 buffers; a buffer holds 512
+        // bytes of elements, or one element when it is larger.
+        constexpr size_t kMap = 8 * sizeof(void*);
+        CHECK(heapBytes(std::deque<int64_t>{}) == kMap + 512);            // one buffer, empty
+        CHECK(heapBytes(std::deque<int64_t>{1, 2, 3}) == kMap + 512);
+        CHECK(heapBytes(std::deque<int64_t>(64, 1)) == kMap + 2 * 512);   // the one past: a second
+        CHECK(heapBytes(std::deque<std::string>(20, kLong))                // 16 strings a buffer
+              == kMap + 2 * 512 + 20 * kLongBytes);
+        CHECK(heapBytes(std::deque<std::array<char, 600>>(3)) == kMap + 4 * 600);
+    }
+#endif
+
     SECTION("[entry-bytes] types with a trivial destructor own nothing") {
         CHECK(heapBytes(std::string_view(kLong)) == 0);    // borrows, owns nothing
         CHECK(heapBytes(std::chrono::system_clock::now()) == 0);
@@ -2059,6 +2085,12 @@ TEST_CASE("Entry bytes - heapBytes matches the blocks libstdc++ allocates",
         reserved.reserve(100);                                  // buckets, no node
         check(reserved);
         check(std::vector<std::vector<std::string>>{{kLong}, {}, {kLong, "a"}});
+        check(std::list<std::string>{kLong, "a", kLong});
+        check(std::list<long double>{1.0L, 2.0L});              // 16-byte aligned nodes
+        check(std::forward_list<std::string>{kLong, "a"});
+        check(std::deque<int64_t>{});                           // its map and one buffer
+        check(std::deque<std::string>(100, kLong));             // seven buffers
+        check(std::deque<std::array<char, 600>>(3));            // one element a buffer
     }
 
     SECTION("[entry-bytes] capacity beyond size") {
@@ -2087,6 +2119,24 @@ TEST_CASE("Entry bytes - heapBytes matches the blocks libstdc++ allocates",
             o.tags.emplace_back(kLong);
             o.label.reserve(64);
             return o;
+        });
+        checkBuilt([] {
+            // The map grows at the front; the buffers at the back are freed,
+            // the map keeps its size.
+            std::deque<int64_t> d;
+            for (int64_t i = 0; i < 2'000; ++i) d.push_front(i);
+            for (int i = 0; i < 1'900; ++i) d.pop_back();
+            return d;
+        });
+        checkBuilt([] {
+            std::deque<std::string> d(100, kLong);
+            d.clear();                                  // one buffer kept, and the map
+            return d;
+        });
+        checkBuilt([] {
+            std::deque<std::string> d(100, kLong);
+            std::deque<std::string> taken = std::move(d);
+            return d;                                   // a map and a buffer of its own
         });
     }
 
@@ -2271,10 +2321,29 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
         CHECK(heapBytes(set) == malloc_usable_size(const_cast<void*>(array)) + heapBlockHeader());
         CHECK(heapBytes(set) > blockBytes(set.bucket_count() * sizeof(void*)));
     }
+
+    SECTION("[block-bytes] a list's node, a deque's map and buffers are read on themselves") {
+        namespace hb = jcailloux::relais::detail::heap_bytes;
+        auto roomOf = [](const void* block) {
+            return malloc_usable_size(const_cast<void*>(block)) + heapBlockHeader();
+        };
+        std::list<int64_t> list;
+        std::optional<std::deque<int64_t>> deque;
+        {
+            relais_test::GenerousNew generous;
+            list.push_back(1);
+            deque.emplace(3, 1);            // the map and one buffer
+        }
+        CHECK(heapBytes(list) == roomOf(hb::nodeBlock<decltype(list)>(list.begin())));
+        CHECK(heapBytes(list) > blockBytes(hb::kListNodeBytes<int64_t>));
+        const auto map = hb::dequeMap(*deque);
+        CHECK(heapBytes(*deque) == roomOf(map.block) + roomOf(*deque->begin()._M_node));
+        CHECK(heapBytes(*deque) > blockBytes(map.size * sizeof(void*)) + blockBytes(512));
+    }
 #endif
 
 #if defined(__GLIBCXX__)
-    SECTION("[block-bytes] the blocks read are the value's own: nodes, bucket arrays, bit words") {
+    SECTION("[block-bytes] the blocks read are the value's own: nodes, bucket arrays, bit words, a deque's") {
         namespace hb = jcailloux::relais::detail::heap_bytes;
         auto onlyBlock = [](const relais_test::RecordHeldBlocks& recorded) {
             REQUIRE(recorded.blocks().size() == 1);
@@ -2285,7 +2354,7 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
             relais_test::RecordHeldBlocks recorded;
             m.emplace(1, 1);
             recorded.stop();
-            CHECK(hb::nodeBlock(m.begin()) == onlyBlock(recorded));
+            CHECK(hb::nodeBlock<decltype(m)>(m.begin()) == onlyBlock(recorded));
         }
         {
             std::unordered_set<int64_t> set;
@@ -2293,7 +2362,7 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
             relais_test::RecordHeldBlocks recorded;
             set.insert(1);
             recorded.stop();
-            CHECK(hb::nodeBlock(set.begin()) == onlyBlock(recorded));
+            CHECK(hb::nodeBlock<decltype(set)>(set.begin()) == onlyBlock(recorded));
         }
         {
             std::unordered_map<std::string, int64_t> map;
@@ -2317,6 +2386,46 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
             recorded.stop();
             CHECK(hb::bitWords(bits) == onlyBlock(recorded));
         }
+        {
+            std::list<int64_t> list;
+            relais_test::RecordHeldBlocks recorded;
+            list.push_back(1);
+            recorded.stop();
+            CHECK(hb::nodeBlock<decltype(list)>(list.begin()) == onlyBlock(recorded));
+        }
+        {
+            std::forward_list<int64_t> list;
+            relais_test::RecordHeldBlocks recorded;
+            list.push_front(1);
+            recorded.stop();
+            CHECK(hb::nodeBlock<decltype(list)>(list.begin()) == onlyBlock(recorded));
+        }
+        {
+            // A deque holds its map, of the size read at its start, and a
+            // buffer for each slot from the first element's to the one past
+            // the last's: nothing else.
+            relais_test::RecordHeldBlocks recorded;
+            std::deque<int64_t> deque;
+            for (int64_t i = 0; i < 2'000; ++i) deque.push_front(i);   // the map grows
+            for (int i = 0; i < 1'000; ++i) deque.pop_back();
+            recorded.stop();
+            const auto& held = recorded.blocks();
+            auto heldAt = [&](const void* block) {
+                return std::ranges::find(held, block, [](const auto& b) -> const void* { return b.block; });
+            };
+            const auto map = hb::dequeMap(deque);
+            CHECK(map.size > 8);
+            const auto mapBlock = heldAt(map.block);
+            REQUIRE(mapBlock != held.end());
+            CHECK(mapBlock->requested == map.size * sizeof(void*));
+            size_t buffers = 0;
+            for (auto slot = deque.begin()._M_node; slot <= deque.end()._M_node; ++slot, ++buffers) {
+                const auto buffer = heldAt(*slot);
+                REQUIRE(buffer != held.end());
+                CHECK(buffer->requested == 512);
+            }
+            CHECK(held.size() == 1 + buffers);
+        }
     }
 #endif
 
@@ -2329,6 +2438,9 @@ TEST_CASE("Block bytes - each block weighs the room the allocator gives it",
         check(std::vector<int64_t>(10'000, 1));
         check(std::vector<bool>(200'000, true));
         check(std::vector<TestItemEntity>(200));   // a list page's items
+#if defined(__GLIBCXX__)
+        check(std::deque<int64_t>(200'000, 1));    // a map of 3,128 addresses
+#endif
         CHECK(blockBytes(20'000) == 20'000);       // without the block: its request
     }
 
@@ -2545,6 +2657,36 @@ TEST_CASE("Entry bytes - node formulas are libstdc++'s node types",
     STATIC_REQUIRE(hb::kTreeNodeBytes<IntPair> == sizeof(std::_Rb_tree_node<IntPair>));
     STATIC_REQUIRE(hb::kTreeNodeBytes<StrPair> == sizeof(std::_Rb_tree_node<StrPair>));
     STATIC_REQUIRE(hb::kTreeNodeBytes<long double> == sizeof(std::_Rb_tree_node<long double>));
+
+    // List nodes: two links, then the value; forward list nodes: one link.
+    STATIC_REQUIRE(hb::kListNodeBytes<char> == sizeof(std::_List_node<char>));
+    STATIC_REQUIRE(hb::kListNodeBytes<int> == sizeof(std::_List_node<int>));
+    STATIC_REQUIRE(hb::kListNodeBytes<std::string> == sizeof(std::_List_node<std::string>));
+    STATIC_REQUIRE(hb::kListNodeBytes<long double> == sizeof(std::_List_node<long double>));
+    STATIC_REQUIRE(hb::kForwardListNodeBytes<char> == sizeof(std::_Fwd_list_node<char>));
+    STATIC_REQUIRE(hb::kForwardListNodeBytes<int> == sizeof(std::_Fwd_list_node<int>));
+    STATIC_REQUIRE(hb::kForwardListNodeBytes<std::string> == sizeof(std::_Fwd_list_node<std::string>));
+    STATIC_REQUIRE(hb::kForwardListNodeBytes<long double>
+                   == sizeof(std::_Fwd_list_node<long double>));
+
+    // A forward list node's value: one link past the node's start, at its own
+    // alignment.
+    auto valueOffset = [](const auto& node) {
+        return static_cast<size_t>(reinterpret_cast<const char*>(node._M_valptr())
+                                   - reinterpret_cast<const char*>(&node));
+    };
+    std::_Fwd_list_node<char> narrow;
+    std::_Fwd_list_node<std::string> string;
+    std::_Fwd_list_node<long double> wide;
+    CHECK(valueOffset(narrow) == hb::kNodeValueOffset<1, char>);
+    CHECK(valueOffset(string) == hb::kNodeValueOffset<1, std::string>);
+    CHECK(valueOffset(wide) == hb::kNodeValueOffset<1, long double>);
+    STATIC_REQUIRE(hb::kNodeValueOffset<1, long double> == 16);
+
+    // Each container's nodes are its family's.
+    STATIC_REQUIRE(hb::kNodeBytesOf<std::multiset<char>, char> == hb::kTreeNodeBytes<char>);
+    STATIC_REQUIRE(hb::kNodeBytesOf<std::list<char>, char> == hb::kListNodeBytes<char>);
+    STATIC_REQUIRE(hb::kNodeBytesOf<std::forward_list<char>, char> == hb::kForwardListNodeBytes<char>);
 
     // Hash nodes: the next link, the value, the hash when it is kept.
     STATIC_REQUIRE(hb::kHashNodeBytes<IntPair, false>

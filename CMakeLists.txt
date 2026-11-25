@@ -216,14 +216,16 @@ if(RELAIS_BUILD_TESTS)
     # -------------------------------------------------------------------------
     # Rejection tests: a declaration the library must refuse
     # -------------------------------------------------------------------------
+    #   relais_add_compile_test(<name> <source> [DEFINITIONS <def>...])
+    #     passes when <source>, with <def>... defined, compiles; the target is
+    #     built only by the test, never by the default build.
     #   relais_add_compile_fail_test(<name> <source> <regex> [DEFINITIONS <def>...])
     #     passes when compiling <source>, with <def>... defined, prints <regex>
-    #     (the static_assert text); the target is built only by the test, never
-    #     by the default build.
+    #     (the static_assert text); built only by the test as well.
     #   relais_add_generator_reject_test(<name> <sources_dir> <regex>)
     #     passes when the entity generator prints <regex> for <sources_dir>.
     # -------------------------------------------------------------------------
-    function(relais_add_compile_fail_test name source regex)
+    function(relais_add_compile_test name source)
         cmake_parse_arguments(ARG "" "" "DEFINITIONS" ${ARGN})
         add_library(${name} OBJECT EXCLUDE_FROM_ALL ${source})
         target_link_libraries(${name} PRIVATE jcailloux::relais)
@@ -233,9 +235,15 @@ if(RELAIS_BUILD_TESTS)
         add_test(NAME ${name}
                  COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${name})
         set_tests_properties(${name} PROPERTIES
-            PASS_REGULAR_EXPRESSION "${regex}"
-            LABELS "relais;compile-fail"
+            LABELS "relais;compile"
             RESOURCE_LOCK "build_tree")
+    endfunction()
+
+    function(relais_add_compile_fail_test name source regex)
+        relais_add_compile_test(${name} ${source} ${ARGN})
+        set_tests_properties(${name} PROPERTIES
+            PASS_REGULAR_EXPRESSION "${regex}"
+            LABELS "relais;compile-fail")
     endfunction()
 
     function(relais_add_generator_reject_test name sources_dir regex)
@@ -312,31 +320,38 @@ if(RELAIS_BUILD_TESTS)
     relais_add_compile_fail_test(compile_fail_heap_bytes_hash_state
         tests/compile_fail/heap_bytes_hash_state.cpp
         "heapBytes: this hash container's bucket array is out of reach")
-    foreach(held PMR_STRING PMR_VECTOR PMR_TREE PMR_HASH)
+    foreach(held PMR_STRING PMR_VECTOR PMR_TREE PMR_HASH PMR_LIST PMR_DEQUE)
         string(TOLOWER ${held} held_name)
         relais_add_compile_fail_test(compile_fail_heap_bytes_${held_name}
             tests/compile_fail/heap_bytes_foreign_allocator.cpp
             "heapBytes: this container's allocator is not std::allocator"
             DEFINITIONS ${held})
     endforeach()
-    foreach(held TREE_NODES HASH_NODES BIT_WORDS)
+    foreach(held TREE_NODES HASH_NODES BIT_WORDS LIST_NODES DEQUE_BLOCKS)
         string(TOLOWER ${held} held_name)
         relais_add_compile_fail_test(compile_fail_heap_bytes_debug_${held_name}
             tests/compile_fail/heap_bytes_debug_mode.cpp
             "heapBytes: libstdc\\+\\+'s debug mode \\(_GLIBCXX_DEBUG\\) hides where"
             DEFINITIONS ${held})
     endforeach()
+    relais_add_compile_test(compile_heap_bytes_debug_readable
+        tests/compile_fail/heap_bytes_debug_mode.cpp
+        DEFINITIONS READABLE)
     relais_add_compile_fail_test(compile_fail_heap_bytes_out_of_reach_bit_words
         tests/compile_fail/heap_bytes_out_of_reach.cpp
         "heapBytes: outside libstdc\\+\\+, a std::vector<bool>'s words are out of reach"
         DEFINITIONS BIT_WORDS)
-    foreach(held LARGE_NODES ALIGNED_NODES)
+    foreach(held LARGE_NODES ALIGNED_NODES ALIGNED_LIST_NODES)
         string(TOLOWER ${held} held_name)
         relais_add_compile_fail_test(compile_fail_heap_bytes_out_of_reach_${held_name}
             tests/compile_fail/heap_bytes_out_of_reach.cpp
             "heapBytes: outside libstdc\\+\\+, this container's nodes are out of reach"
             DEFINITIONS ${held})
     endforeach()
+    relais_add_compile_fail_test(compile_fail_heap_bytes_out_of_reach_deque_blocks
+        tests/compile_fail/heap_bytes_out_of_reach.cpp
+        "heapBytes: outside libstdc\\+\\+, a std::deque's map and buffers are out of reach"
+        DEFINITIONS DEQUE_BLOCKS)
     relais_add_compile_fail_test(compile_fail_weighed_function_lambda
         tests/compile_fail/weighed_function_lambda.cpp
         "heapBytes: no rule counts the heap this type owns")

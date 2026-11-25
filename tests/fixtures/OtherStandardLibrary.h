@@ -17,7 +17,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <forward_list>
 #include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
