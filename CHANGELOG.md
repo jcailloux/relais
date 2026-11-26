@@ -83,7 +83,7 @@
   every few dozen such values, with a `membarrier` system call, which
   interrupts every core running a thread of the process: up to hundreds of
   thousands per second under a heavy load of writes. `relais-sweep` now does
-  it, once per 4096 values and at most once per millisecond, and not at all
+  it, once per 1024 values and at most once per millisecond, and not at all
   at rest; a long sweep no longer holds back, for as long as it lasts, the
   release of what the other threads replace. A process without
   `relais-sweep` (no repository with GDSF or an `l1_ttl`) keeps the old way.

@@ -493,3 +493,30 @@ TEST_CASE("epoch - a retire frees a block or two of what is ready, not a whole l
     for (long i = 0; i < kBlocks; ++i) retire();
     CHECK(Freed::count - freed_at_start == kBlocks + 1);
 }
+
+TEST_CASE("epoch - between advances milliseconds apart, a thread that retires thousands of blocks takes no step",
+          "[chunkmap][epoch]") {
+    epoch::memory_pool<Freed> pool;
+    auto& ep = epoch::internal::get_epoch();
+    REQUIRE_FALSE(ep.has_advancer());
+    // This thread is the advancer: the epoch moves by the updates here only,
+    // and only a retire's step changes the state of the steps.
+    ep.attach_advancer();
+    struct Detach {
+        ~Detach() { epoch::internal::get_epoch().detach_advancer(); }
+    } detach;
+
+    // 8192 retires between two advances: a block every 120 ns between
+    // advances a millisecond apart, or 8 ms of a thread that retires a
+    // million blocks a second while the advancer runs that late.
+    constexpr long kBetween = 8192;
+    constexpr int kAdvances = 4;
+    const auto state = ep.epoch_state.load();
+    const long before = ep.get_current();
+    for (int a = 0; a < kAdvances; ++a) {
+        for (long i = 0; i < kBetween; ++i) pool.Retire(pool.New());
+        REQUIRE(ep.update_epoch());
+    }
+    CHECK(ep.epoch_state.load() == state);
+    CHECK(ep.get_current() == before + kAdvances);
+}

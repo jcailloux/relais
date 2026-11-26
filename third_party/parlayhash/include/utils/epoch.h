@@ -283,7 +283,14 @@ struct alignas(64) epoch_s {
   // a worker's path. A worker that retired memory_pool::fallback_retires
   // blocks into a pool without seeing the epoch move (no advancer runs, or
   // none advances) steps again until it moves.
-  static constexpr unsigned long advancer_period = 4096;
+  // A block is freed once two advances followed its retire: the lists hold
+  // what the process retired over two or three periods, two to three
+  // thousand blocks at 1024. Each advance costs a scan of the announcements
+  // and a membarrier: a few hundred per second at a moderate rate of
+  // retires. At a high rate an advancer that advances once per millisecond
+  // at most (as relais's does) is bound by its interval instead, from a
+  // million retires per second on at 1024.
+  static constexpr unsigned long advancer_period = 1024;
 
   void attach_advancer() { advancers.fetch_add(1); }
   void detach_advancer() { advancers.fetch_sub(1); }
@@ -623,9 +630,12 @@ private:
 
  public:
   // The retires a worker makes into the pool without seeing the epoch move,
-  // an advancer attached, before it steps again (see attach_advancer): four
-  // of the advancer's periods.
-  static constexpr long fallback_retires = 4 * (long) epoch_s::advancer_period;
+  // an advancer attached, before it steps again (see attach_advancer). The
+  // worker's own retires, apart from advancer_period: an advancer bound by
+  // its interval lets a worker retire thousands of blocks between two
+  // advances, and as many more for each millisecond it runs late. 16384 is
+  // about 10 ms of a thread that retires 1.5 M blocks a second.
+  static constexpr long fallback_retires = 16384;
 
   memory_pool() {
     long workers = max_num_workers;

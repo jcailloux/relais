@@ -658,13 +658,15 @@ TEST_CASE("Maintenance - the decisions' arithmetic",
         // Retired a moment ago, no rate since (a thread that stalled): 10 ms.
         CHECK(detail::epochWait(0.0, 0, 0ms) == 10ms);
         CHECK(detail::epochWait(0.0, 0, 20ms) == 10ms);
-        // The time the rest of the count takes: 4096 retires at 1 M/s.
-        CHECK(near(detail::epochWait(1e6, 0, 0ms), 4096us));
-        CHECK(near(detail::epochWait(1e6, 2048, 0ms), 2048us));
+        // The time the rest of the count takes: here the whole count in 4 ms.
+        constexpr uint64_t kCount = detail::kAdvanceRetires;
+        constexpr double kRate = static_cast<double>(kCount) * 250.0;
+        CHECK(near(detail::epochWait(kRate, 0, 0ms), 4ms));
+        CHECK(near(detail::epochWait(kRate, kCount / 2, 0ms), 2ms));
         // No longer than 10 ms at a low rate, no sooner than 1 ms at a high one.
-        CHECK(detail::epochWait(1e5, 0, 0ms) == 10ms);
-        CHECK(detail::epochWait(1e9, 0, 0ms) == 1ms);
-        CHECK(detail::epochWait(1e6, 10'000, 0ms) == 1ms);  // more than the count pending
+        CHECK(detail::epochWait(kRate / 10, 0, 0ms) == 10ms);
+        CHECK(detail::epochWait(kRate * 10, 0, 0ms) == 1ms);
+        CHECK(detail::epochWait(kRate, 2 * kCount, 0ms) == 1ms);  // more than the count pending
     }
 
     SECTION("[controller] under pressure, the overshoot and what comes in during a sweep") {
