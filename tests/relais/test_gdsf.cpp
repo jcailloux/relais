@@ -635,6 +635,40 @@ TEST_CASE("GDSF - ScoreHistogram",
         REQUIRE(t600 >= t300);
     }
 
+    SECTION("[histogram] a threshold evicts every entry of the buckets it covers, and no other") {
+        // fast_log2_approx falls below log2 by up to 0.086, most at a mantissa
+        // of 0.44: such a score is recorded in the bucket below the power of
+        // two its log2 is past. Scores across the range and past it, and the
+        // floats on each side of every bucket's bound.
+        std::vector<float> scores;
+        for (float v = 0.0005f; v < 1e9f; v *= 1.0173f) scores.push_back(v);
+        for (int i = 0; i + 1 < ScoreHistogram::N; ++i) {
+            const float b = ScoreHistogram::upperBound(i);
+            scores.push_back(b);
+            scores.push_back(std::nextafter(b, 0.0f));
+        }
+        size_t kept = 0, beyond = 0;
+        float first_kept = 0.0f;
+        for (const float v : scores) {
+            ScoreHistogram h{};
+            h.record(v, 1);
+            const float t = h.thresholdForBytes(1);
+            const int i = ScoreHistogram::bucketOf(v);
+            if (!(v < t) && kept++ == 0) first_kept = v;
+            // The least score past bucket i: one float less is in bucket i.
+            if (i + 1 < ScoreHistogram::N
+                && (ScoreHistogram::bucketOf(t) != i + 1
+                    || ScoreHistogram::bucketOf(std::nextafter(t, 0.0f)) != i)) {
+                ++beyond;
+            }
+        }
+        CAPTURE(scores.size(), first_kept);
+        CHECK(kept == 0);
+        CHECK(beyond == 0);
+        CHECK(ScoreHistogram::upperBound(ScoreHistogram::N - 1)
+              == std::numeric_limits<float>::infinity());
+    }
+
     SECTION("[histogram] thresholdForBytes returns 0 for target 0") {
         ScoreHistogram h{};
         h.record(1.0f, 100);

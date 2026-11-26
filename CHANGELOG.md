@@ -190,6 +190,11 @@
   views held across a database round trip, the L1 fell well under its budget.
   The budget now counts what the L1 caches: an entry leaves the count as it is
   evicted, and a value served without being cached does not count.
+- **An L1 a little over its memory budget could stay over it** (GDSF builds):
+  the eviction threshold missed the entries whose score lay in the upper third
+  of the score range it picked, so a small overshoot evicted nothing until it
+  grew past that range. The threshold now evicts every entry of the range it
+  picks, and only those.
 - **What the L1 let go of could stay allocated long after a sweep**: the
   entries writes replaced or removed, and the values served without being
   cached. Each sweep that removed entries, expired or evicted, held their

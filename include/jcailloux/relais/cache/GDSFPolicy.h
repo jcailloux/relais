@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <stop_token>
@@ -70,9 +71,11 @@ inline float fast_log2_approx(float x) {
 // ScoreHistogram — 128 log2 buckets for memory-aware eviction
 // =========================================================================
 //
-// Covers scores from 2^-10 (~0.001) to 2^23.25 (~10M).
+// Covers scores from 2^-10 (~0.001) to 2^23.25 (~10M), clamped at both ends.
 // Each bucket stores cumulative bytes of entries in that score range.
-// O(1) recording via fast_log2_approx, O(N) threshold computation.
+// O(1) recording via fast_log2_approx, O(N) threshold computation. A
+// threshold evicts exactly the entries recorded in the buckets it covers
+// (see upperBound).
 // Size: 128 x 8B = 1KB.
 
 struct ScoreHistogram {
@@ -85,34 +88,53 @@ struct ScoreHistogram {
 
     void reset() { std::memset(bytes, 0, sizeof(bytes)); }
 
-    /// Record an entry (score, byte size) into the appropriate bucket.
-    void record(float score, size_t entry_bytes) {
-        int idx = (score <= 0.0f) ? 0
+    /// The bucket a score is recorded in (0 for a score of 0 or below).
+    static int bucketOf(float score) {
+        return (score <= 0.0f) ? 0
             : std::clamp(static_cast<int>((fast_log2_approx(score) - kLogMin) * kInvStep),
                          0, N - 1);
-        bytes[idx] += entry_bytes;
     }
 
-    /// Find the threshold score such that entries below it total >= target_bytes.
-    /// Walks buckets low-to-high, accumulating bytes.
+    /// Record an entry (score, byte size) into the appropriate bucket.
+    void record(float score, size_t entry_bytes) {
+        bytes[bucketOf(score)] += entry_bytes;
+    }
+
+    /// The least score recorded past bucket `i`: a score is below it exactly
+    /// when it is recorded in bucket `i` or below. fast_log2_approx is linear
+    /// in the bits of the float (bits / 2^23 − 127) and falls below log2 by up
+    /// to 0.086, a third of a bucket: the bound is found on the bits, as the
+    /// buckets are. The exact power of two would leave the scores of the
+    /// bucket's upper third above it. +inf for the last bucket, where the
+    /// largest scores are recorded.
+    static float upperBound(int i) {
+        if (i >= N - 1) return std::numeric_limits<float>::infinity();
+        const double bound = static_cast<double>(kLogMin)
+                           + static_cast<double>(i + 1) / static_cast<double>(kInvStep);
+        auto bits = static_cast<uint32_t>(std::ceil((bound + 127.0) * 8388608.0));
+        // bucketOf computes in float: step to its exact boundary.
+        while (bucketOf(fromBits(bits - 1)) > i) --bits;
+        while (bucketOf(fromBits(bits)) <= i) ++bits;
+        return fromBits(bits);
+    }
+
+    /// Find the threshold score such that entries below it total >= target_bytes:
+    /// the upper bound of the bucket where the bytes, walked low-to-high,
+    /// reach the target, so that it evicts every entry of the buckets it
+    /// covers.
     /// Returns 0 on cold start (empty histogram) to avoid nuclear eviction.
-    /// Returns exp2(kLogMax) when the histogram is populated but the target
-    /// exceeds its total — evict everything in this chunk; the while(isOverBudget)
-    /// loop will sweep more chunks as needed.
+    /// Returns +inf when the histogram is populated but the target exceeds its
+    /// total — evict everything in this chunk; the next sweeps evict more
+    /// chunks as needed.
     float thresholdForBytes(size_t target_bytes) const {
         if (target_bytes == 0) return 0.0f;
         uint64_t cumul = 0;
         for (int i = 0; i < N; ++i) {
             cumul += bytes[i];
-            if (cumul >= target_bytes) {
-                float log_val = kLogMin + static_cast<float>(i + 1) / kInvStep;
-                return std::exp2(log_val);
-            }
+            if (cumul >= target_bytes) return upperBound(i);
         }
         // Cold start (empty histogram): return 0 to avoid nuclear eviction.
-        // Populated but insufficient: return max threshold to evict all
-        // entries in this chunk — the caller's loop handles multi-chunk convergence.
-        return (cumul > 0) ? std::exp2(kLogMax) : 0.0f;
+        return (cumul > 0) ? upperBound(N - 1) : 0.0f;
     }
 
     /// Exponential moving average merge: this = alpha * newer + (1 - alpha) * this.
@@ -123,6 +145,13 @@ struct ScoreHistogram {
                 alpha * static_cast<float>(newer.bytes[i])
               + one_minus_alpha * static_cast<float>(bytes[i]));
         }
+    }
+
+private:
+    static float fromBits(uint32_t bits) {
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
     }
 };
 
