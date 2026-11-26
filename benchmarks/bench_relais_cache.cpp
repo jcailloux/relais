@@ -607,11 +607,26 @@ TEST_CASE("Benchmark - L1 throughput mixed", "[benchmark][throughput][mixed]") {
 
     SECTION("L1 mixed read/evict \xe2\x80\x94 distributed (95R/5W)") {
         // Production model: reads hit L1, writes are non-blocking evict() only.
-        // In production, eviction is instant (~20ns) and re-population happens
-        // lazily via coroutine suspension (non-blocking). Reads that miss go to
-        // DB but in production this suspends the coroutine, not the thread.
-        // Here we skip DB misses to measure pure L1 read + evict throughput.
-        struct MixedOps { int64_t reads = 0; int64_t evicts = 0; };
+        // A read that misses (its key evicted) fetches the row and stores it
+        // back; in production the coroutine suspends meanwhile, not the
+        // thread. Here the read puts the value back at once, without the
+        // database: the cache stays full, each eviction retires a value that
+        // the epoch frees, and the reads of an evicted key miss until one of
+        // them puts it back.
+        // Copied before the run: a view held across it would pin the epoch.
+        auto values = [&] {
+            using Item = std::remove_cvref_t<decltype(*TestInternals::getFromCache<L1TestItemRepo>(ids[0]))>;
+            std::vector<Item> out;
+            out.reserve(NUM_KEYS);
+            for (auto id : ids) {
+                auto v = TestInternals::getFromCache<L1TestItemRepo>(id);
+                REQUIRE(v != nullptr);
+                out.push_back(*v);
+            }
+            return out;
+        }();
+
+        struct MixedOps { int64_t reads = 0; int64_t evicts = 0; int64_t refills = 0; };
         std::vector<MixedOps> thread_ops(THREADS);
 
         L1TestItemRepo::resetMetrics();
@@ -619,17 +634,19 @@ TEST_CASE("Benchmark - L1 throughput mixed", "[benchmark][throughput][mixed]") {
             std::mt19937 rng(tid * 42 + 7);
             MixedOps local;
             while (running.load(std::memory_order_relaxed)) {
-                auto kid = ids[(tid * 11 + local.reads + local.evicts) % NUM_KEYS];
+                const auto idx = (tid * 11 + local.reads + local.evicts) % NUM_KEYS;
+                const auto kid = ids[idx];
                 if (rng() % 20 != 0) {  // 95% reads
                     auto task = L1TestItemRepo::find(kid);
                     if (task.await_ready()) {
                         doNotOptimize(task.await_resume());
                     } else {
-                        // Key evicted by another thread — in production this
-                        // suspends the coroutine (non-blocking). Skip here.
+                        // Evicted: the value the fetch would store.
+                        TestInternals::putInCache<L1TestItemRepo>(kid, values[idx]);
+                        ++local.refills;
                     }
                     ++local.reads;
-                } else {  // 5% evictions (non-blocking, ~20ns)
+                } else {  // 5% evictions (non-blocking)
                     L1TestItemRepo::evict(kid);
                     ++local.evicts;
                 }
@@ -638,10 +655,11 @@ TEST_CASE("Benchmark - L1 throughput mixed", "[benchmark][throughput][mixed]") {
             return local.reads + local.evicts;
         });
 
-        int64_t total_reads = 0, total_evicts = 0;
+        int64_t total_reads = 0, total_evicts = 0, total_refills = 0;
         for (auto& t : thread_ops) {
             total_reads += t.reads;
             total_evicts += t.evicts;
+            total_refills += t.refills;
         }
         auto m = L1TestItemRepo::metrics();
         double miss_rate = (1.0 - m.l1HitRatio()) * 100.0;
@@ -650,6 +668,7 @@ TEST_CASE("Benchmark - L1 throughput mixed", "[benchmark][throughput][mixed]") {
         std::ostringstream extra;
         extra << "\n  L1 miss rate:    " << std::fixed << std::setprecision(1)
               << miss_rate << "% (" << m.l1_misses << " misses)"
+              << "\n  put back:        " << total_refills
               << formatSweepMetrics();
         WARN(msg + extra.str());
     }
