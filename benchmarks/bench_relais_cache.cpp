@@ -56,7 +56,7 @@ inline std::string gdsf_banner() {
     std::ostringstream out;
     out << "\n  [config] GDSF: " << (GDSFPolicy::enabled ? "ON" : "OFF")
         << "  |  access: direct fetch_add"
-        << "  |  cleanup every " << (GDSFPolicy::kCleanupMask + 1) << " insertions";
+        << "  |  a sweep per " << GDSFPolicy::kTicksPerSweep << " ticks";
     if (GDSFPolicy::enabled && GDSFPolicy::instance().maxMemory() > 0)
         out << "  |  budget " << GDSFPolicy::instance().maxMemory() << " B";
     return out.str();

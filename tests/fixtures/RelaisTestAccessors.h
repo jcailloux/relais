@@ -11,6 +11,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -449,35 +450,96 @@ struct TestInternals {
         return total;
     }
 
-    /// Ticks counted toward the maintenance sweep: compare two readings.
+    /// Ticks counted toward the maintenance sweep, by every thread: compare
+    /// two readings.
     static uint64_t sweepTicks() {
-        return jcailloux::relais::cache::GDSFPolicy::instance()
-            .insertion_counter_.load(std::memory_order_relaxed);
+        return jcailloux::relais::cache::GDSFPolicy::instance().ticks();
     }
 
     /// Counts `periods` periods of activity (GDSFPolicy::kAgingTicks each),
-    /// as as many stores would, without asking for the sweeps they would:
-    /// whole periods keep the sweeps' count of ticks where it was.
+    /// as as many stores would, without the activity's sweeps they would ask
+    /// for.
     static void advanceActivity(uint64_t periods) {
-        using Policy = jcailloux::relais::cache::GDSFPolicy;
-        Policy::instance().insertion_counter_.fetch_add(
-            periods * Policy::kAgingTicks, std::memory_order_relaxed);
+        advanceTicks(periods * jcailloux::relais::cache::GDSFPolicy::kAgingTicks);
     }
 
-    /// Counts `ticks` ticks of activity without asking for sweeps; less than
-    /// a period moves the sweeps' count of ticks, which the next reset
-    /// realigns.
+    /// Counts `ticks` ticks of activity without the activity's sweeps they
+    /// would ask for: the sweeps' mark moves with them, under the exclusion
+    /// the maintenance thread decides under.
     static void advanceTicks(uint64_t ticks) {
-        jcailloux::relais::cache::GDSFPolicy::instance().insertion_counter_.fetch_add(
-            ticks, std::memory_order_relaxed);
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        auto exclusion = policy.lockForPass();
+        jcailloux::relais::cache::detail::L1Ledger::tick(ticks);
+        policy.activity_mark_ += ticks;
+        policy.activity_mark_seen_.store(policy.activity_mark_, std::memory_order_release);
     }
 
     /// Ticks of one full sweep cycle: every chunk of the policy swept once.
     static size_t sweepCycleTicks() {
         using Policy = jcailloux::relais::cache::GDSFPolicy;
-        return (Policy::kCleanupMask + 1)
+        return Policy::kTicksPerSweep
             * static_cast<size_t>(Policy::instance().chunkCount());
     }
+
+    /// The global sweeps run since the last reset (forced passes aside).
+    static uint32_t sweepCount() {
+        return jcailloux::relais::cache::GDSFPolicy::instance()
+            .sweep_cursor_.load(std::memory_order_relaxed);
+    }
+
+    /// The bytes the last global sweep evicted (GDSFPolicy::recordEvicted).
+    static uint64_t lastSweepEvicted() {
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        auto exclusion = policy.lockForPass();
+        return policy.sweep_evicted_;
+    }
+
+    /// Sets the rate at which bytes come into the L1, as two measures a
+    /// second apart would read it, and the time a sweep takes: the horizon a
+    /// sweep under pressure aims over (see detail::evictionTarget).
+    static void setInflow(double bytes_per_second, double sweep_seconds) {
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        auto exclusion = policy.lockForPass();
+        const auto now = std::chrono::steady_clock::now();
+        policy.inflow_ = {};
+        policy.inflow_.measure(0, 0, now - std::chrono::seconds{1});
+        policy.inflow_.measure(static_cast<int64_t>(bytes_per_second), 0, now);
+        policy.sweep_seconds_ = sweep_seconds;
+    }
+
+    /// Whether the budget's sweeps are paused (GDSFPolicy::kStallFraction).
+    static bool pressureStalled() {
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        auto exclusion = policy.lockForPass();
+        return policy.pressure_stalled_;
+    }
+
+    /// Waits for the maintenance thread's next decision; returns when it saw
+    /// it.
+    static std::chrono::steady_clock::time_point awaitDecision() {
+        auto& decisions = jcailloux::relais::cache::GDSFPolicy::instance().decisions_;
+        const uint32_t seen = decisions.load(std::memory_order_acquire);
+        decisions.wait(seen, std::memory_order_acquire);
+        return std::chrono::steady_clock::now();
+    }
+
+    /// For its scope, the maintenance thread neither measures between sweeps
+    /// nor sweeps for the budget: what a test sets by hand (a threshold, a
+    /// budget) and the bytes it reads stay until a sweep it runs or awaits.
+    /// Waits for the decision in progress.
+    struct PauseController {
+        PauseController() {
+            using Policy = jcailloux::relais::cache::GDSFPolicy;
+            Policy::paused_for_testing_.store(true, std::memory_order_relaxed);
+            (void)Policy::instance().lockForPass();
+        }
+        ~PauseController() {
+            jcailloux::relais::cache::GDSFPolicy::paused_for_testing_.store(
+                false, std::memory_order_relaxed);
+        }
+        PauseController(const PauseController&) = delete;
+        PauseController& operator=(const PauseController&) = delete;
+    };
 
     /// Holds the sweep exclusion for its scope, as a sweep in progress does:
     /// taken as a forced pass takes it.

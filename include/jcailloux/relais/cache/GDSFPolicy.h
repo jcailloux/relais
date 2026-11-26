@@ -7,6 +7,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <stop_token>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <utils/epoch.h>
@@ -281,6 +283,83 @@ struct RepoRegistryEntry {
     return {};
 }
 
+/// How long the maintenance thread waits when no sweep is due: 100 ms, and
+/// 10 ms once the bytes the L1 caches reach 90 % of the budget, so that the
+/// pressure is seen soon after it comes. Shorter while bytes come in fast: no
+/// longer than 1/kDecisionInflowFraction of the budget takes to come in at
+/// `inflow` bytes per second, so that so much at most comes in unseen, and
+/// 1 ms at least. A decision costs a few microseconds.
+inline constexpr uint64_t kDecisionInflowFraction = 64;
+[[nodiscard]] inline std::chrono::nanoseconds decisionWait(uint64_t cached, size_t budget,
+                                                           double inflow) noexcept {
+    using namespace std::chrono;
+    nanoseconds wait = milliseconds{100};
+    if (budget == 0) return wait;
+    if (cached >= budget - budget / 10) wait = milliseconds{10};
+    if (inflow > 0.0) {
+        const double seconds = static_cast<double>(budget / kDecisionInflowFraction) / inflow;
+        if (seconds < duration<double>(wait).count()) {
+            wait = std::max<nanoseconds>(duration_cast<nanoseconds>(duration<double>(seconds)),
+                                         milliseconds{1});
+        }
+    }
+    return wait;
+}
+
+/// The bytes a sweep under pressure aims to evict: those cached beyond the
+/// budget, and what comes in at `inflow` bytes per second over `horizon`
+/// seconds, the time a sweep takes. The next measure comes after the sweep:
+/// aiming at the overshoot alone, it would find what came in meanwhile over
+/// the budget again. 0 under the budget.
+[[nodiscard]] inline uint64_t evictionTarget(uint64_t cached, size_t budget,
+                                             double inflow, double horizon) noexcept {
+    if (budget == 0 || cached <= budget) return 0;
+    // Bounded: past it, the threshold evicts the whole chunk all the same.
+    const double coming = inflow > 0.0 && horizon > 0.0 ? std::min(inflow * horizon, 1e18) : 0.0;
+    return cached - budget + static_cast<uint64_t>(coming);
+}
+
+/// The rate at which bytes come into the L1, in bytes per second: what the
+/// cached bytes gained between two measures, plus what the sweeps evicted
+/// meanwhile, which left them. Read over windows of kWindow at least, the
+/// last one closed kept: a sweep or a decision measures far more often, on
+/// intervals too short to mean a rate. Bytes that leave without a sweep (a
+/// write's replaced copy freed, a drain of copies an uncertain write touched)
+/// lower it; a window where more left than came in reads as 0.
+struct InflowMeter {
+    static constexpr std::chrono::milliseconds kWindow{10};
+
+    /// Bytes per second over the last window closed.
+    [[nodiscard]] double rate() const noexcept { return rate_; }
+
+    /// A measure at `now`: `cached` the bytes the L1 caches, `evicted` the bytes
+    /// the sweeps evicted since the previous measure.
+    void measure(int64_t cached, uint64_t evicted,
+                 std::chrono::steady_clock::time_point now) noexcept {
+        if (started_) {
+            bytes_ += cached - last_cached_ + static_cast<int64_t>(evicted);
+            window_ += now - last_at_;
+            if (window_ >= kWindow) {
+                const double seconds = std::chrono::duration<double>(window_).count();
+                rate_ = bytes_ > 0 ? static_cast<double>(bytes_) / seconds : 0.0;
+                bytes_ = 0;
+                window_ = {};
+            }
+        }
+        started_ = true;
+        last_cached_ = cached;
+        last_at_ = now;
+    }
+
+private:
+    bool started_ = false;
+    int64_t last_cached_ = 0;
+    std::chrono::steady_clock::time_point last_at_{};
+    int64_t bytes_ = 0;                        // came in, over the open window
+    std::chrono::steady_clock::duration window_{};
+    double rate_ = 0.0;
+};
+
 }  // namespace detail
 
 // =========================================================================
@@ -296,10 +375,12 @@ struct RepoRegistryEntry {
 //   1. Each repo sweeps 1 chunk (ghost decay, TTL expiration, score-based eviction)
 //   2. Building histogram merged into persistent histogram_ via EMA
 //
-// The global sweep runs on the maintenance thread, never on a thread that
-// serves requests: a tick asks for it and returns (see tickInsertion). One
-// sweep at a time for the whole process: sweep_mu_ excludes the maintenance
-// thread's sweeps and the forced passes.
+// The maintenance thread decides the sweeps and runs them, never a thread
+// that serves requests: a request only counts a tick on its own line (see
+// tickInsertion). It measures what the L1 caches, sweeps under the budget's
+// pressure or for the activity, and measures again after each sweep (see
+// decideLocked). One sweep at a time for the whole process: sweep_mu_
+// excludes the maintenance thread's sweeps and the forced passes.
 
 class GDSFPolicy {
 public:
@@ -307,12 +388,31 @@ public:
     /// When false, all GDSF code paths (metadata, scoring, ghosts) are eliminated.
     static constexpr bool enabled = RELAIS_GDSF_ENABLED;
 
-    /// Compile-time cleanup frequency: sweep every 2^N insertions.
-    /// 0 = disabled. Default 9 = every 512 insertions.
-    /// The mask is an immediate in the `and` instruction — sub-nanosecond check.
+    /// The activity's sweeps: one per 2^N ticks (kTicksPerSweep), at most a
+    /// cycle of them (a sweep per chunk) per kActivityPeriod. 0: none, the
+    /// budget's sweeps and the forced passes only. Default 9: one per 512
+    /// ticks.
     static constexpr uint8_t kCleanupFrequencyLog2 = RELAIS_CLEANUP_FREQUENCY_LOG2;
-    static constexpr size_t kCleanupMask = kCleanupFrequencyLog2 > 0
-        ? (size_t{1} << kCleanupFrequencyLog2) - 1 : ~size_t{0};
+    static constexpr uint64_t kTicksPerSweep =
+        kCleanupFrequencyLog2 > 0 ? uint64_t{1} << kCleanupFrequencyLog2 : 0;
+
+    /// At most a cycle of the activity's sweeps per period: at a high rate of
+    /// ticks they would run back to back, a core busy for little, since the
+    /// counts age with the ticks however many sweeps run (see kAgingTicks).
+    /// The budget's sweeps are not bounded by it.
+    static constexpr std::chrono::milliseconds kActivityPeriod{100};
+
+    /// The budget's sweeps pause after a cycle of them that evicted no more
+    /// than 1/kStallFraction of the overshoot it started with: what is left
+    /// over the budget is not theirs to evict (the table's arrays, what the
+    /// L1 keeps beside its entries), and sweeping the whole cache again would
+    /// find as little. The pause ends as the cached bytes grow past that
+    /// fraction again (new bytes, which may be evicted), as the L1 goes back
+    /// under the budget, or at configure(); the activity's sweeps go on
+    /// meanwhile. Only evictions count: what a cycle also frees, the list
+    /// trackers' drained modifications, it frees in full, and what comes
+    /// after is new bytes, each counted as a tick.
+    static constexpr uint64_t kStallFraction = 64;
 
     static GDSFPolicy& instance() {
         static auto* p = new GDSFPolicy();
@@ -321,6 +421,7 @@ public:
 
     /// Configure the policy. Call once at startup before any repo access.
     /// Excluded from the sweeps, which read it.
+    /// The maintenance thread decides at once on the new budget.
     void configure(const GDSFConfig& cfg) {
         bool budget;
         {
@@ -329,8 +430,10 @@ public:
             linear_below_ = detail::Decay::linearBelow(cfg.decay_rate);
             if (cfg.max_memory > 0) max_memory_ = cfg.max_memory;
             budget = max_memory_ > 0;
+            pressure_stalled_ = false;
         }
         if (budget) warnOfUndercount();
+        wake();
     }
 
     const GDSFConfig& config() const { return config_; }
@@ -372,25 +475,16 @@ public:
     /// Reads the bytes the L1 caches (L1Ledger::read: what it holds, less
     /// what it holds in transit) into the value the budget compares, and
     /// restarts the admissions it bridges: the sums hold them. An admission
-    /// under way meanwhile is seen at the next refresh at the latest. Called
-    /// by each sweep, before and after it evicts, and every 100 ms by
-    /// RuntimeThread. Cost: one cache line per thread.
+    /// under way meanwhile is seen at the next refresh at the latest. The
+    /// maintenance thread reads them so at each decision, and each sweep
+    /// before and after it evicts (see measureLocked). Cost: one cache line
+    /// per thread.
     ///
     /// What a sweep evicts leaves the cached bytes as it goes, freed or not:
     /// a reader that holds the epoch delays its release, not the next
     /// sweep's view, which would evict it a second time.
     void refreshCacheBytes() noexcept {
-        if constexpr (enabled) {
-            admitted_since_refresh_.store(0, std::memory_order_relaxed);
-            // Sums read while other threads allocate and free move: near an
-            // empty cache they can read below zero for an instant.
-            const auto r = detail::L1Ledger::read();
-            const int64_t cached = r.cached();
-            cache_bytes_.store(cached > 0 ? static_cast<uint64_t>(cached) : 0,
-                               std::memory_order_relaxed);
-            transit_bytes_.store(r.transit > 0 ? static_cast<uint64_t>(r.transit) : 0,
-                                 std::memory_order_relaxed);
-        }
+        if constexpr (enabled) (void)publish(detail::L1Ledger::read());
     }
 
     /// The bytes the L1 held in transit at the last refresh: what it served
@@ -422,10 +516,11 @@ public:
     static constexpr uint64_t kAgingTicks = 4096;
 
     /// The ticks counted since the process started: the activity the counts
-    /// age with. Never goes back. Relaxed: a sweep reads it as it starts a
-    /// chunk.
+    /// age with. Never goes back. A walk over one line per thread (see
+    /// L1Ledger): read as a tier is built and as a sweep starts a chunk,
+    /// never on a request's path.
     uint64_t ticks() const noexcept {
-        return insertion_counter_.load(std::memory_order_relaxed);
+        return detail::L1Ledger::ticks();
     }
 
     /// What `periods` periods of activity take from the counts (see
@@ -438,10 +533,12 @@ public:
     // Deterministic Cleanup Trigger
     // =====================================================================
 
-    /// Tick the global insertion counter, the activity the counts age with
-    /// (see kAgingTicks). Every kCleanupMask+1 ticks, asks the maintenance
-    /// thread for a global sweep and returns: the sweep never runs on the
-    /// ticking thread. Tick sources (see CacheTier::tickSweep):
+    /// Counts a tick of activity: the activity the counts age with (see
+    /// kAgingTicks), and the activity's sweeps follow (see decideLocked). On
+    /// the calling thread's own line (L1Ledger::tick): a relaxed load and
+    /// store, no line shared between cores, no wake-up; the maintenance
+    /// thread sums the lines as it decides. Tick sources (see
+    /// CacheTier::tickSweep):
     ///   - Entry stored: a fill admitted from the database, or a write, which
     ///     the budget does not gate — maintenance sweeps
     ///   - New ghost (a fill not admitted, key seen first) — tracking
@@ -449,11 +546,8 @@ public:
     ///   - List modification tracked
     /// Counted with the sweeps disabled too: the forced passes age the counts
     /// with it.
-    void tickInsertion() {
-        const uint64_t tick = insertion_counter_.fetch_add(1, std::memory_order_relaxed);
-        if (kCleanupFrequencyLog2 > 0 && (tick & kCleanupMask) == kCleanupMask) {
-            requestSweep();
-        }
+    void tickInsertion() noexcept {
+        detail::L1Ledger::tick();
     }
 
     // =====================================================================
@@ -486,10 +580,8 @@ public:
             thread = std::move(maintenance_);
         }
         if (!thread.joinable()) return;
+        // Wakes the thread where it waits for its next decision.
         thread.request_stop();
-        // Wakes the thread where it waits for a request.
-        requested_.fetch_add(1, std::memory_order_release);
-        requested_.notify_one();
         thread.join();
     }
 
@@ -528,6 +620,16 @@ public:
         building_histogram_.record(score, entry_bytes);
     }
 
+    /// Record the bytes a tier's scan selected for eviction, at each entry's
+    /// own count as the histogram records it: the pressure's progress and the
+    /// rate at which bytes come in read them (see decideLocked). Called by
+    /// each tier as its chunk is scanned, during a sweep or a forced pass,
+    /// both under sweep_mu_.
+    void recordEvicted(uint64_t bytes) noexcept {
+        sweep_evicted_ += bytes;
+        evicted_since_measure_ += bytes;
+    }
+
     // =====================================================================
     // Global Sweep
     // =====================================================================
@@ -552,7 +654,7 @@ public:
     /// first one missed. The passes asked for go before the next sweep. None
     /// is served once the thread is stopped.
     /// Cost: a lock, a look over the queue (one slot per repo at most), and,
-    /// unless merged, a push, an increment and a notify.
+    /// unless merged, a push and a notify.
     void requestPass(size_t (*sweep_fn)(long chunk_id)) {
         {
             // The pass sees what was written before the request: the thread
@@ -563,11 +665,9 @@ public:
                 return;
             }
             pass_queue_.push_back(sweep_fn);
-            // Under passes_mu_: a pass in the queue is counted in requested_
-            // (see serveSweeps).
-            requested_.fetch_add(1, std::memory_order_release);
+            passes_requested_.fetch_add(1, std::memory_order_relaxed);
         }
-        requested_.notify_one();
+        wake_.notify_one();
     }
 
 #if RELAIS_ENABLE_METRICS
@@ -577,14 +677,6 @@ public:
 
 private:
     GDSFPolicy() : max_memory_(readMaxMemoryFromEnv()) {
-        // Without GDSF nothing reads the cached bytes: no hook.
-        // Release-store the hook last: a background-thread reader that acquire-
-        // loads it then sees this fully-constructed policy.
-        if constexpr (enabled) {
-            runtime::detail::RuntimeThread::on_tick.store(
-                [] () noexcept { GDSFPolicy::instance().refreshCacheBytes(); },
-                std::memory_order_release);
-        }
         if (max_memory_ > 0) warnOfUndercount();
     }
 
@@ -603,11 +695,9 @@ private:
     }
 
     /// Global sweep: iterates all repos, sweeps one chunk per repo. The caller
-    /// holds sweep_mu_.
-    void sweepLocked() {
-#if RELAIS_ENABLE_METRICS
-        auto sweep_t0 = std::chrono::steady_clock::now();
-#endif
+    /// holds sweep_mu_. Returns the bytes it evicted (see recordEvicted).
+    uint64_t sweepLocked() {
+        const auto sweep_t0 = std::chrono::steady_clock::now();
 
         // 1. Advance global chunk cursor — all repos sweep the SAME chunk.
         long chunk_id = sweep_cursor_.fetch_add(1, std::memory_order_relaxed)
@@ -615,44 +705,45 @@ private:
 
         // 2. Track cycle interval (full rotation of all chunks).
         if (chunk_id == 0) {
-            auto now = std::chrono::steady_clock::now();
             if (last_cycle_tp_ != std::chrono::steady_clock::time_point{}) {
                 auto elapsed_us = static_cast<float>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
-                        now - last_cycle_tp_).count());
+                        sweep_t0 - last_cycle_tp_).count());
                 float prev = avg_cycle_interval_us_.load(std::memory_order_relaxed);
                 avg_cycle_interval_us_.store(
                     prev == 0.0f ? elapsed_us
                                  : kCycleAlpha * elapsed_us + (1.0f - kCycleAlpha) * prev,
                     std::memory_order_relaxed);
             }
-            last_cycle_tp_ = now;
+            last_cycle_tp_ = sweep_t0;
         }
 
         // 3. Compute eviction threshold from the bytes the L1 caches beyond
-        //    the budget. The histogram records what an eviction gives back to
-        //    the ledger (each entry's own count), so the two are in one unit.
-        //    The histogram represents one average chunk (EMA-smoothed), so
-        //    thresholdForBytes(overshoot) returns the score below which enough
-        //    bytes exist to cover the full overshoot.  When overshoot exceeds
-        //    the chunk's total, the threshold goes nuclear (evict all) — this
-        //    is correct bang-bang behaviour that converges quickly.
-        //    Histogram discretisation naturally over-targets (~×1.2 per bucket),
-        //    compensating for inter-sweep admissions.
+        //    the budget, and what comes in while the sweep runs (see
+        //    detail::evictionTarget). The histogram records what an eviction
+        //    gives back to the ledger (each entry's own count), so the two
+        //    are in one unit. The histogram represents one average chunk
+        //    (EMA-smoothed), so thresholdForBytes(target) returns the score
+        //    below which enough bytes exist to cover the target. When the
+        //    target exceeds the chunk's total, the threshold goes nuclear
+        //    (evict all) — this is correct bang-bang behaviour that converges
+        //    quickly.
         {
             float threshold = 0.0f;
             if constexpr (enabled) {
-                refreshCacheBytes();
-                const uint64_t cached = cache_bytes_.load(std::memory_order_relaxed);
-                if (max_memory_ > 0 && cached > max_memory_) {
-                    threshold = histogram_.thresholdForBytes(cached - max_memory_);
-                }
+                measureLocked(sweep_t0);
+                const uint64_t target = detail::evictionTarget(
+                    cache_bytes_.load(std::memory_order_relaxed), max_memory_,
+                    inflow_.rate(), sweep_seconds_);
+                if (target > 0) threshold = histogram_.thresholdForBytes(target);
             }
             cached_threshold_.store(threshold, std::memory_order_relaxed);
         }
 
-        // 4. Sweep all repos on that chunk (records into building_histogram_)
+        // 4. Sweep all repos on that chunk (records into building_histogram_,
+        //    and what they evict into sweep_evicted_)
         building_histogram_.reset();
+        sweep_evicted_ = 0;
         {
             std::shared_lock rlock(registry_mutex_);
             for (const auto& entry : registry_) {
@@ -665,25 +756,40 @@ private:
 
         // 6. Read the bytes the L1 caches once the evicted entries are gone,
         //    so isOverBudget() reflects them at once.
-        refreshCacheBytes();
+        const auto sweep_t1 = std::chrono::steady_clock::now();
+        if constexpr (enabled) measureLocked(sweep_t1);
+
+        // 7. The time a sweep takes: the horizon of the next one's target.
+        const double seconds = std::chrono::duration<double>(sweep_t1 - sweep_t0).count();
+        sweep_seconds_ = sweep_seconds_ == 0.0
+            ? seconds : kCycleAlpha * seconds + (1.0 - kCycleAlpha) * sweep_seconds_;
 
 #if RELAIS_ENABLE_METRICS
-        auto sweep_ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - sweep_t0).count());
-        sweep_counters_.record(sweep_ns);
+        sweep_counters_.record(static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(sweep_t1 - sweep_t0).count()));
 #endif
+        return sweep_evicted_;
     }
 
-    /// Asks the maintenance thread for one global sweep. The notify makes a
-    /// system call only when the thread sleeps: 1-2 µs, once every
-    /// kCleanupMask+1 ticks.
-    void requestSweep() noexcept {
-        // Release: the sweep that serves this request sees what the ticking
-        // thread wrote before it (the entry it stored, the modification it
-        // tracked).
-        requested_.fetch_add(1, std::memory_order_release);
-        requested_.notify_one();
+    /// Reads the bytes the L1 caches and those in transit, as
+    /// refreshCacheBytes() does, and returns what it caches.
+    int64_t publish(const detail::L1Ledger::Reading& r) noexcept {
+        admitted_since_refresh_.store(0, std::memory_order_relaxed);
+        // Sums read while other threads allocate and free move: near an
+        // empty cache they can read below zero for an instant.
+        const int64_t cached = r.cached();
+        cache_bytes_.store(cached > 0 ? static_cast<uint64_t>(cached) : 0,
+                           std::memory_order_relaxed);
+        transit_bytes_.store(r.transit > 0 ? static_cast<uint64_t>(r.transit) : 0,
+                             std::memory_order_relaxed);
+        return cached;
+    }
+
+    /// refreshCacheBytes(), and a measure of the rate at which bytes come in
+    /// (see detail::InflowMeter). The caller holds sweep_mu_.
+    void measureLocked(std::chrono::steady_clock::time_point now) noexcept {
+        const int64_t cached = publish(detail::L1Ledger::read());
+        inflow_.measure(cached, std::exchange(evicted_since_measure_, 0), now);
     }
 
     /// Starts the maintenance thread, under maintenance_mu_, as the first tier
@@ -703,68 +809,182 @@ private:
             removed += sweep_fn(chunk_id);
         }
         // As a sweep ends: what the pass evicted is seen by isOverBudget() at once.
-        refreshCacheBytes();
+        if constexpr (enabled) measureLocked(std::chrono::steady_clock::now());
         return removed;
     }
 
-    /// The maintenance thread, until stopped: the passes asked for (see
-    /// requestPass), then one global sweep per request. More than a cycle of
-    /// sweeps behind (a sweep per chunk), it drops the oldest requests: each
-    /// chunk is still swept once per cycle of ticks, and the delay never
-    /// exceeds one cycle.
-    ///
-    /// requested_ counts the sweeps and the passes asked for, served_ those
-    /// served: with no pass queued, their difference is the sweeps due.
+    /// The maintenance thread, until stopped: one decision after another
+    /// (see decideLocked), each under the exclusion, which a forced pass
+    /// waiting for it takes first; between two, the wait the decision asks
+    /// for, which a pass asked for, configure() or a stop request ends
+    /// sooner.
     void serveSweeps(const std::stop_token& stop) {
         runtime::detail::nameThisThread("relais-sweep");
         // Holds parlay's pool of thread ids until the thread ends.
         (void)parlay::my_thread_id();
-        for (;;) {
-            const uint32_t requested = requested_.load(std::memory_order_acquire);
-            if (stop.stop_requested()) return;
-            if (requested == served_.load(std::memory_order_relaxed)) {
-                requested_.wait(requested, std::memory_order_acquire);
-                continue;
-            }
+        while (!stop.stop_requested()) {
             yieldToPasses();
-            std::lock_guard exclusion(sweep_mu_);
-            uint32_t served = served_.load(std::memory_order_relaxed);
-            size_t (*pass)(long) = nullptr;
-            uint32_t due;
+            std::chrono::nanoseconds wait;
             {
-                std::lock_guard lock(passes_mu_);
-                if (!pass_queue_.empty()) {
-                    // Off the queue as it starts: a request from now on asks
-                    // for another pass.
-                    pass = pass_queue_.front();
-                    pass_queue_.erase(pass_queue_.begin());
-                }
-                due = requested_.load(std::memory_order_acquire);
+                std::lock_guard exclusion(sweep_mu_);
+                wait = decideLocked();
+                // Release: a thread that waits for this decision sees its
+                // effects (see awaitSweeps).
+                activity_mark_seen_.store(activity_mark_, std::memory_order_release);
             }
-            if (pass) {
-                try {
-                    (void)passLocked(pass);
-                } catch (...) {
-                    logSweepFailure("a requested sweep pass");
-                }
-            } else {
-                if (due == served) continue;  // a reset dropped them
-                const auto cycle = static_cast<uint32_t>(config_.chunk_count);
-                if (due - served > cycle) served = due - cycle;
-                try {
-                    sweepLocked();
-                } catch (...) {
-                    // A sweep that fails (an allocation) is dropped, and the
-                    // next one starts over: the thread must not end.
-                    logSweepFailure("a maintenance sweep");
-                }
+            decisions_.fetch_add(1, std::memory_order_release);
+            decisions_.notify_all();
+            if (wait > std::chrono::nanoseconds::zero()) {
+                std::unique_lock lock(passes_mu_);
+                wake_.wait_for(lock, stop, wait,
+                               [this] { return wake_asked_ || !pass_queue_.empty(); });
+                wake_asked_ = false;
             }
-            // Release: a thread that waits for this sweep or pass sees its
-            // effects.
-            served_.store(served + 1, std::memory_order_release);
-            served_.notify_all();
         }
     }
+
+    /// One decision, under sweep_mu_:
+    ///   1. a pass asked for (see requestPass), which goes first;
+    ///   2. the bytes the L1 caches read again (see measureLocked);
+    ///   3. the budget's pressure: over the budget, a sweep, and the next
+    ///      decision at once, until the L1 is back under it; after a cycle of
+    ///      sweeps that evicted almost nothing, a pause until new bytes come
+    ///      in (see kStallFraction);
+    ///   4. the activity: a sweep per kTicksPerSweep ticks counted since the
+    ///      last, a cycle of them at most (older ones are dropped: each chunk
+    ///      is still swept once per cycle of ticks), and a cycle at most per
+    ///      kActivityPeriod. Any sweep serves one of them: it does what they
+    ///      are for (expiry, the counts' aging, the list tracker's drain).
+    /// Returns zero after a pass or a sweep, the time to wait when none is due.
+    std::chrono::nanoseconds decideLocked() {
+        size_t (*pass)(long) = nullptr;
+        {
+            std::lock_guard lock(passes_mu_);
+            if (!pass_queue_.empty()) {
+                // Off the queue as it starts: a request from now on asks for
+                // another pass.
+                pass = pass_queue_.front();
+                pass_queue_.erase(pass_queue_.begin());
+            }
+        }
+        if (pass) {
+            try {
+                (void)passLocked(pass);
+            } catch (...) {
+                logSweepFailure("a requested sweep pass");
+            }
+            passes_served_.fetch_add(1, std::memory_order_release);
+            return std::chrono::nanoseconds::zero();
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if constexpr (enabled) {
+            if (!pausedForTesting()) measureLocked(now);
+        }
+        const uint64_t activity_due = activityDueLocked(ticks());
+
+        if (pressure_stalled_) {
+            const uint64_t cached = cache_bytes_.load(std::memory_order_relaxed);
+            if (cached <= max_memory_ || cached > pressure_resume_above_) pressure_stalled_ = false;
+        }
+        if (pressureDue()) {
+            if (pressure_sweeps_ == 0) {
+                pressure_overshoot_ = cache_bytes_.load(std::memory_order_relaxed) - max_memory_;
+            }
+            pressure_evicted_ += sweepServing(activity_due, "a sweep under pressure");
+            if (++pressure_sweeps_ >= static_cast<uint64_t>(config_.chunk_count)) {
+                const uint64_t step = pressure_overshoot_ / kStallFraction;
+                if (pressure_evicted_ <= step) {
+                    pressure_stalled_ = true;
+                    pressure_resume_above_ =
+                        cache_bytes_.load(std::memory_order_relaxed) + std::max<uint64_t>(step, 1);
+                }
+                pressure_sweeps_ = 0;
+                pressure_evicted_ = 0;
+            }
+            return std::chrono::nanoseconds::zero();
+        }
+        pressure_sweeps_ = 0;
+        pressure_evicted_ = 0;
+
+        std::chrono::nanoseconds wait = detail::decisionWait(
+            cache_bytes_.load(std::memory_order_relaxed), max_memory_, inflow_.rate());
+        if (activity_due > 0) {
+            if (now - activity_window_ >= kActivityPeriod) {
+                activity_window_ = now;
+                activity_sweeps_ = 0;
+            }
+            if (activity_sweeps_ < static_cast<uint64_t>(config_.chunk_count)) {
+                ++activity_sweeps_;
+                (void)sweepServing(activity_due, "a maintenance sweep");
+                return std::chrono::nanoseconds::zero();
+            }
+            wait = std::min(wait, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      activity_window_ + kActivityPeriod - now));
+        }
+        return wait;
+    }
+
+    /// Over the budget, and its sweeps not paused (see kStallFraction).
+    bool pressureDue() const noexcept {
+        if constexpr (!enabled) {
+            return false;
+        } else {
+            return !pressure_stalled_ && !pausedForTesting() && max_memory_ > 0
+                && cache_bytes_.load(std::memory_order_relaxed) > max_memory_;
+        }
+    }
+
+    /// The activity's sweeps due at `ticks` (see decideLocked): drops the
+    /// ones older than a cycle.
+    uint64_t activityDueLocked(uint64_t ticks) noexcept {
+        if constexpr (kTicksPerSweep == 0) {
+            return 0;
+        } else {
+            if (ticks <= activity_mark_) return 0;
+            const auto cycle = static_cast<uint64_t>(config_.chunk_count);
+            const uint64_t due = (ticks - activity_mark_) / kTicksPerSweep;
+            if (due <= cycle) return due;
+            activity_mark_ += (due - cycle) * kTicksPerSweep;
+            return cycle;
+        }
+    }
+
+    /// A global sweep, which serves one of the activity's sweeps if any is
+    /// due. Returns the bytes it evicted. A sweep that fails (an allocation)
+    /// is dropped, and the next one starts over: the thread must not end.
+    uint64_t sweepServing(uint64_t activity_due, const char* what) {
+        uint64_t evicted = 0;
+        try {
+            evicted = sweepLocked();
+        } catch (...) {
+            logSweepFailure(what);
+        }
+        if (activity_due > 0) activity_mark_ += kTicksPerSweep;
+        return evicted;
+    }
+
+    /// Ends the maintenance thread's wait: it decides at once.
+    void wake() {
+        {
+            std::lock_guard lock(passes_mu_);
+            wake_asked_ = true;
+        }
+        wake_.notify_one();
+    }
+
+#ifdef RELAIS_BUILDING_TESTS
+    // While set, the maintenance thread neither measures between sweeps nor
+    // sweeps for the budget: only the activity's sweeps and the passes run,
+    // and what a test sets by hand (a threshold, a budget) stays until they
+    // do (see TestInternals::PauseController).
+    static inline std::atomic<bool> paused_for_testing_{false};
+    static bool pausedForTesting() noexcept {
+        return paused_for_testing_.load(std::memory_order_relaxed);
+    }
+#else
+    static constexpr bool pausedForTesting() noexcept { return false; }
+#endif
 
     /// Takes sweep_mu_ for a forced pass. While a pass waits for it, the
     /// maintenance thread does not start another sweep: the pass waits for
@@ -815,31 +1035,42 @@ private:
 
     /// Reset all global state for test isolation, between two sweeps. The
     /// sweeps and passes not served yet are dropped: none is pending after it.
+    /// The activity goes on, the tiers age their chunks with it: the ticks
+    /// stay, and the next activity's sweep is due a full count of ticks
+    /// after the reset.
     void reset() {
         auto exclusion = lockForPass();
         cached_threshold_.store(0.0f, std::memory_order_relaxed);
         histogram_.reset();
         building_histogram_.reset();
-        // The activity goes on, the tiers age their chunks with it; the next
-        // sweep is asked for a full count of ticks after the reset.
-        if constexpr (kCleanupFrequencyLog2 > 0) {
-            const uint64_t ticks = insertion_counter_.load(std::memory_order_relaxed);
-            insertion_counter_.store((ticks + kCleanupMask) & ~uint64_t{kCleanupMask},
-                                     std::memory_order_relaxed);
-        }
+        activity_mark_ = detail::L1Ledger::ticks();
+        activity_mark_seen_.store(activity_mark_, std::memory_order_release);
+        activity_window_ = {};
+        activity_sweeps_ = 0;
+        pressure_sweeps_ = 0;
+        pressure_evicted_ = 0;
+        pressure_overshoot_ = 0;
+        pressure_stalled_ = false;
+        pressure_resume_above_ = 0;
         sweep_cursor_.store(0, std::memory_order_relaxed);
         last_cycle_tp_ = {};
         avg_cycle_interval_us_.store(0.0f, std::memory_order_relaxed);
-        refreshCacheBytes();
+        sweep_seconds_ = 0.0;
+        sweep_evicted_ = 0;
+        evicted_since_measure_ = 0;
+        inflow_ = {};
+        if constexpr (enabled) measureLocked(std::chrono::steady_clock::now());
 #if RELAIS_ENABLE_METRICS
         sweep_counters_.reset();
 #endif
         {
             std::lock_guard lock(passes_mu_);
             pass_queue_.clear();
-            served_.store(requested_.load(std::memory_order_relaxed), std::memory_order_release);
+            passes_served_.store(passes_requested_.load(std::memory_order_relaxed),
+                                 std::memory_order_release);
         }
-        served_.notify_all();
+        decisions_.fetch_add(1, std::memory_order_release);
+        decisions_.notify_all();
         // Registry and max_memory_ intentionally NOT cleared.
     }
 
@@ -860,10 +1091,6 @@ private:
     detail::ScoreHistogram building_histogram_{};  // temporary, rebuilt each sweep
     std::atomic<float> cached_threshold_{0.0f};
 
-    // Deterministic insertion counter (replaces probabilistic hash-based
-    // trigger), and the activity the counts age with: never goes back.
-    std::atomic<uint64_t> insertion_counter_{0};
-
     // Global chunk cursor — all repos sweep the same chunk per sweep round.
     std::atomic<uint32_t> sweep_cursor_{0};
 
@@ -871,6 +1098,24 @@ private:
     static constexpr float kCycleAlpha = 0.2f;  // EMA α — half-life ≈ 3 cycles
     std::chrono::steady_clock::time_point last_cycle_tp_{};
     std::atomic<float> avg_cycle_interval_us_{0.0f};
+
+    // The decisions' state, under sweep_mu_ (see decideLocked).
+    // The activity: the ticks its sweeps have served, and its window.
+    uint64_t activity_mark_ = 0;
+    std::chrono::steady_clock::time_point activity_window_{};
+    uint64_t activity_sweeps_ = 0;  // in the window
+    // The budget's pressure: the cycle of its sweeps under way.
+    uint64_t pressure_sweeps_ = 0;
+    uint64_t pressure_evicted_ = 0;
+    uint64_t pressure_overshoot_ = 0;  // as the cycle started
+    bool pressure_stalled_ = false;      // paused (see kStallFraction)
+    uint64_t pressure_resume_above_ = 0;  // the cached bytes that end the pause
+    // What the sweeps evict (see recordEvicted), the rate at which bytes come
+    // in, and the time a sweep takes (EMA, kCycleAlpha), in seconds.
+    uint64_t sweep_evicted_ = 0;          // by the sweep under way
+    uint64_t evicted_since_measure_ = 0;  // since the last measure
+    detail::InflowMeter inflow_{};
+    double sweep_seconds_ = 0.0;
 
     // The bytes the L1 caches and those it holds in transit, as the last
     // refresh read them from the ledger, and the bytes admitted since (see
@@ -886,15 +1131,21 @@ private:
     // Forced passes waiting for sweep_mu_ (see lockForPass).
     std::atomic<uint32_t> passes_waiting_{0};
 
-    // Global sweeps requested by the ticks, and passes by requestPass, served
-    // by the maintenance thread. served_ changes under sweep_mu_ only.
-    std::atomic<uint32_t> requested_{0};
-    std::atomic<uint32_t> served_{0};
+    // The passes asked for (not merged) and served, and the maintenance
+    // thread's decisions, with the activity's mark as each one left it: what
+    // a test waits on (see awaitSweeps).
+    std::atomic<uint32_t> passes_requested_{0};
+    std::atomic<uint32_t> passes_served_{0};
+    std::atomic<uint32_t> decisions_{0};
+    std::atomic<uint64_t> activity_mark_seen_{0};
 
     // The passes asked for and not started, oldest first; one per sweep_fn at
-    // most. A push and its increment of requested_ are made under passes_mu_.
+    // most. Under passes_mu_, with the request that ends the maintenance
+    // thread's wait.
     std::mutex passes_mu_;
     std::vector<size_t (*)(long chunk_id)> pass_queue_;
+    std::condition_variable_any wake_;
+    bool wake_asked_ = false;
 
     // The maintenance thread. The policy is never destroyed: the thread is
     // stopped by stopMaintenance() only.
@@ -912,17 +1163,33 @@ public:
     /// Reset all global state for test isolation (test-only).
     void resetForTesting() { reset(); }
 
-    /// Waits until the maintenance thread has served the sweeps and the passes
-    /// requested before the call; at once if it does not run (test-only).
+    /// Asks the maintenance thread to decide at once (test-only).
+    void decideNow() { wake(); }
+
+    /// Waits until the maintenance thread has served the passes asked for
+    /// before the call, and the activity's sweeps that the ticks counted
+    /// before it ask for (a cycle at most, a cycle per kActivityPeriod); at
+    /// once if it does not run. The budget's sweeps are not waited for. 10 s
+    /// at most: a test that waits longer fails on what it checks next, it
+    /// does not hang. The thread decides at least every 100 ms (test-only).
     void awaitSweeps() {
-        const uint32_t due = requested_.load(std::memory_order_relaxed);
         {
             std::lock_guard lock(maintenance_mu_);
             if (!maintenance_.joinable()) return;
         }
-        for (uint32_t served;
-             static_cast<int32_t>(due - (served = served_.load(std::memory_order_acquire))) > 0; ) {
-            served_.wait(served, std::memory_order_acquire);
+        const uint32_t passes = passes_requested_.load(std::memory_order_relaxed);
+        const uint64_t ticks_due = ticks();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        wake();
+        for (;;) {
+            const uint32_t decisions = decisions_.load(std::memory_order_acquire);
+            const bool passes_served = static_cast<int32_t>(
+                passes - passes_served_.load(std::memory_order_acquire)) <= 0;
+            const bool sweeps_served = kTicksPerSweep == 0
+                || ticks_due < activity_mark_seen_.load(std::memory_order_acquire) + kTicksPerSweep;
+            if (passes_served && sweeps_served) return;
+            if (std::chrono::steady_clock::now() >= deadline) return;
+            decisions_.wait(decisions, std::memory_order_acquire);
         }
     }
 

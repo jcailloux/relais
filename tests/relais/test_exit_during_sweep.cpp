@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -59,7 +60,7 @@ int main() {
     Repo::warmup();  // builds the repository's state: entities and list
     GDSFPolicy::instance().enroll({&slowSweep, &noEntries, "test:slow"});
 
-    for (size_t i = 0; i <= GDSFPolicy::kCleanupMask; ++i) {
+    for (uint64_t i = 0; i < GDSFPolicy::kTicksPerSweep; ++i) {
         GDSFPolicy::instance().tickInsertion();
     }
     g_sweep_entered.wait(false);

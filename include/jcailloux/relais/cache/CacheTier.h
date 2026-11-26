@@ -426,6 +426,11 @@ public:
         GhostDecays* ghost_decays = nullptr;
         // The periods of activity since the chunk's last sweep (see ChunkAging).
         Decay decay{};
+        // The bytes of the entry the predicate weighed last, and of what the
+        // scan selected for eviction (GDSFPolicy::recordEvicted), at each
+        // one's own count, as the histogram records it.
+        size_t entry_bytes = 0;
+        uint64_t evicted = 0;
     };
 
     struct SweepResult {
@@ -473,9 +478,12 @@ public:
                             return ghostCleanupPred(key, te, ctx);
                         auto* ce = static_cast<typename Map::CacheEntry*>(
                             te.template asReal<typename Map::EntryHeader>());
-                        return realCleanupPred(key, *ce, ctx)
+                        const bool out = realCleanupPred(key, *ce, ctx)
                             || extra(key, ce->metadata, ce->value, chunk_id);
+                        if (out) ctx.evicted += ctx.entry_bytes;
+                        return out;
                     });
+                policy.recordEvicted(ctx.evicted);
             } else {
                 removed = map_.cleanup_chunk(chunk_id, n_chunks,
                     [this, &ctx, &extra, chunk_id](const Key& key, auto te) {
@@ -849,6 +857,7 @@ private:
             // Histogram: what evicting the entry frees. Its key stays in the
             // table, as a ghost or a free slot of the bucket array.
             GDSFPolicy::instance().recordEntry(score, entry_bytes);
+            ctx.entry_bytes = entry_bytes;
 
             // TTL
             if constexpr (kHasTTL) {
@@ -879,7 +888,9 @@ private:
         const uint32_t count = te.ghostCount();
         const uint32_t decayed = ctx.decay.apply(count);
         if (decayed == 0) {
-            GDSFPolicy::instance().recordEntry(0.0f, Map::slotBytes(key));
+            const size_t bytes = Map::slotBytes(key);
+            GDSFPolicy::instance().recordEntry(0.0f, bytes);
+            ctx.evicted += bytes;
             return true;
         }
         if (decayed != count && ctx.ghost_decays) {

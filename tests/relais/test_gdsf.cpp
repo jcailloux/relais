@@ -152,23 +152,21 @@ using GDSFCoordRepo2  = Repo<TestItemEntity, "gdsf:coord2",  gt::ManualCleanup>;
 
 template<typename... Repos>
 void resetRepos() {
-    // Unconditional cache clear (not threshold-based purge, which skips entries above threshold=0)
-    (TestInternals::resetEntityCacheState<Repos>(), ...);
-    // Flush all deferred destructors accumulated in the epoch pool.
-    (TestInternals::clearEntityCachePools<Repos>(), ...);
-    (TestInternals::resetRepoGDSFState<Repos>(), ...);
+    {
+        // Excluded from the sweeps, as a pass is: the maintenance thread
+        // sweeps on its own while a test leaves the L1 over a budget it set.
+        TestInternals::HoldSweepExclusion hold;
+        // Unconditional cache clear (not threshold-based purge, which skips entries above threshold=0)
+        (TestInternals::resetEntityCacheState<Repos>(), ...);
+        // Flush all deferred destructors accumulated in the epoch pool.
+        (TestInternals::clearEntityCachePools<Repos>(), ...);
+        (TestInternals::resetRepoGDSFState<Repos>(), ...);
+    }
     TestInternals::resetGDSF();
     // The periods of activity start now: the next sweep ages nothing the
     // activity of earlier tests left due (see 2.).
     (TestInternals::startAgingNow<Repos>(), ...);
 }
-
-/// Stops RuntimeThread's 100 ms read of the held bytes for its scope.
-struct PauseTickHook {
-    using RuntimeThread = jcailloux::relais::runtime::detail::RuntimeThread;
-    RuntimeThread::TickHook hook = RuntimeThread::on_tick.exchange(nullptr);
-    ~PauseTickHook() { RuntimeThread::on_tick.store(hook); }
-};
 
 /// Reset ALL test repos to ensure clean global threshold.
 /// Excludes GDSFRegRepo1/2/3 (tested for registration, must not be pre-registered).
@@ -947,6 +945,8 @@ TEST_CASE("GDSF - every fill from the database passes the same admission",
 {
     TransactionGuard tx;
     auto& policy = GDSFPolicy::instance();
+    // The threshold and the budget set here stay: no sweep for the budget.
+    TestInternals::PauseController pause;
     resetRepos<GDSFGhostRepo>();
     TestInternals::resetListCacheState<TestArticleListRepo>();
     struct Restore {
@@ -1455,6 +1455,7 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
     }
 
     SECTION("[budget] the bytes the L1 caches beyond it are evicted") {
+        TestInternals::PauseController pause;  // the sweeps here are the test's
         // Room for half the entries: the same cache is now over budget.
         policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2)});
 
@@ -1508,15 +1509,20 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
         CHECK(cached() < static_cast<int64_t>(budget));
     }
 
-    SECTION("[budget] the cached bytes are read again every 100 ms, sweep or not") {
-        policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2)});
-        policy.sweepNow();  // reads the ledger; an empty histogram evicts nothing
-        REQUIRE(policy.isOverBudget());
+    SECTION("[budget] the cached bytes are read again at each decision, sweep or not") {
+        {
+            TestInternals::PauseController pause;  // no sweep for the budget yet
+            policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2)});
+            policy.sweepNow();  // reads the ledger; an empty histogram evicts nothing
+            REQUIRE(policy.isOverBudget());
 
-        // The cache empties; no sweep runs: RuntimeThread reads it.
-        TestInternals::resetEntityCacheState<GDSFItemRepo>();
-        TestInternals::clearEntityCachePools<GDSFItemRepo>();
-        REQUIRE(cached() < base + (held - base) / 2);
+            // The cache empties, behind the sweeps' back.
+            TestInternals::resetEntityCacheState<GDSFItemRepo>();
+            TestInternals::clearEntityCachePools<GDSFItemRepo>();
+            REQUIRE(cached() < base + (held - base) / 2);
+            REQUIRE(policy.isOverBudget());
+        }
+        // The maintenance thread reads it at its next decision.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
         while (policy.isOverBudget() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
@@ -1524,7 +1530,7 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
     }
 
     SECTION("[budget] a sweep reads the cached bytes as it starts and as it ends") {
-        PauseTickHook pause;  // only the sweep reads them here
+        TestInternals::PauseController pause;  // only the sweep reads them here
 
         // A histogram to place a threshold: one cycle under no pressure.
         for (long i = 0; i < policy.chunkCount(); ++i) policy.sweepNow();
@@ -1562,7 +1568,7 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
     struct RestoreBudget {
         ~RestoreBudget() { GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory}); }
     } restore;
-    PauseTickHook pause;  // only the sweeps read the cached bytes here
+    TestInternals::PauseController pause;  // only the sweeps read the cached bytes here
 
     // Entries written, not read from the database: all of one score, so that a
     // sweep over budget evicts its whole chunk.
@@ -1603,6 +1609,9 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
         const size_t kept = GDSFItemRepo::size();
         REQUIRE(kept < static_cast<size_t>(kEntries));
         CHECK_FALSE(policy.isOverBudget());
+        // What it evicted, at each entry's own count: no more than was cached.
+        CHECK(TestInternals::lastSweepEvicted() > 0);
+        CHECK(TestInternals::lastSweepEvicted() <= full - empty);
         CHECK(policy.transitBytes() > transit_before);
         CHECK(L1Ledger::sum() > static_cast<int64_t>(policy.maxMemory()));  // still held
 
@@ -1617,6 +1626,221 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
     TestInternals::freeRetired(TestInternals::entityMapOf<GDSFItemRepo>());
     policy.refreshCacheBytes();
     CHECK(policy.transitBytes() == transit_before);
+
+    resetAllTestRepos();
+}
+
+
+// #############################################################################
+//
+//  19b'. GDSF - the maintenance thread holds the budget on its own
+//
+// #############################################################################
+
+TEST_CASE("GDSF - over the budget, the L1 goes back under it with no tick",
+          "[integration][db][gdsf][budget][controller]")
+{
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+
+    TransactionGuard tx;
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    struct RestoreBudget {
+        ~RestoreBudget() { GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory}); }
+    } restore;
+    auto cached = [] { return L1Ledger::read().cached(); };
+
+    constexpr size_t kEntries = 64;
+    const int64_t base = cached();
+    for (size_t i = 0; i < kEntries; ++i) {
+        sync(GDSFItemRepo::find(insertTestItem("pressure_" + std::to_string(i),
+                                               static_cast<int32_t>(i))));
+    }
+    REQUIRE(GDSFItemRepo::size() == kEntries);
+    const int64_t held = cached();
+
+    // Room for half the entries, and nothing stored from now on: no tick asks
+    // for a sweep (a load of hits alone).
+    const uint64_t ticks = TestInternals::sweepTicks();
+    const auto budget = static_cast<int64_t>(base + (held - base) / 2);
+    policy.configure({.max_memory = static_cast<size_t>(budget)});
+
+    // Within it as the maintenance thread leaves it: the ghosts of a sweep go
+    // in after its entries go out, and a reading in between can be within it.
+    auto withinAtRest = [&] {
+        if (cached() > budget) return false;
+        TestInternals::awaitDecision();
+        TestInternals::awaitDecision();
+        return cached() <= budget;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!withinAtRest() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    CHECK(cached() <= budget);
+    CHECK(GDSFItemRepo::size() < kEntries);
+    CHECK(TestInternals::sweepTicks() == ticks);
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - the budget's sweeps pause until new bytes come, when what is over it is not theirs to evict",
+          "[gdsf][budget][controller]")
+{
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+    using namespace std::chrono_literals;
+
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    // Bytes the L1 counts and no sweep evicts (as the table's arrays), 7 MiB
+    // past a budget of 1 MiB: the pause ends past 1/64 of that, ~112 KiB more.
+    // Counted and taken back on this thread.
+    constexpr int64_t kUnevictable = int64_t{8} << 20;
+    constexpr int64_t kFew = int64_t{16} << 10;
+    constexpr int64_t kMore = int64_t{256} << 10;
+    int64_t counted = 0;
+    struct Restore {
+        int64_t& counted;
+        ~Restore() {
+            L1Ledger::add(-counted);
+            GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory});
+        }
+    } restore{counted};
+    auto count = [&counted](int64_t bytes) {
+        L1Ledger::add(bytes);
+        counted += bytes;
+    };
+    auto sweepsOver = [](auto span) {
+        const uint32_t before = TestInternals::sweepCount();
+        std::this_thread::sleep_for(span);
+        return TestInternals::sweepCount() - before;
+    };
+    auto awaitPause = [] {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!TestInternals::pressureStalled() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        return TestInternals::pressureStalled();
+    };
+    const auto cycle = static_cast<uint32_t>(policy.chunkCount());
+
+    count(kUnevictable);
+    policy.configure({.max_memory = size_t{1} << 20});
+
+    // A cycle evicts nothing: the sweeps pause, and none runs while nothing
+    // comes in (an empty sweep takes microseconds: in a loop, thousands).
+    REQUIRE(awaitPause());
+    CHECK(sweepsOver(200ms) == 0);
+
+    // Less than 1/64 of the overshoot more: still paused.
+    count(kFew);
+    CHECK(sweepsOver(100ms) == 0);
+
+    // Past it: a cycle, which evicts nothing, and the pause again.
+    count(kMore);
+    CHECK(sweepsOver(200ms) == cycle);
+    CHECK(awaitPause());
+
+    // configure() ends it: a cycle.
+    policy.configure({.max_memory = size_t{1} << 20});
+    CHECK(sweepsOver(200ms) == cycle);
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - a sweep under pressure aims past the overshoot by what comes in while it runs",
+          "[integration][db][gdsf][budget][controller]")
+{
+    TransactionGuard tx;
+    auto& policy = GDSFPolicy::instance();
+    TestInternals::PauseController pause;  // the sweeps here are the test's
+    resetAllTestRepos();
+    struct RestoreBudget {
+        ~RestoreBudget() { GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory}); }
+    } restore;
+
+    for (int i = 0; i < 64; ++i) {
+        sync(GDSFItemRepo::find(insertTestItem("aim_" + std::to_string(i), i)));
+    }
+    // A histogram to place a threshold: one cycle under no pressure.
+    for (long i = 0; i < policy.chunkCount(); ++i) policy.sweepNow();
+    REQUIRE(policy.threshold() == 0.0f);
+
+    // A few bytes over the budget: aimed at alone, they take the lowest
+    // scores only.
+    constexpr uint64_t kOver = 64;
+    policy.refreshCacheBytes();
+    policy.configure({.max_memory = static_cast<size_t>(TestInternals::budgetCacheBytes() - kOver)});
+    const float nuclear = std::numeric_limits<float>::infinity();
+    REQUIRE(policy.persistentHistogram().thresholdForBytes(kOver) < nuclear);
+
+    // A GiB per second comes in, and a sweep takes a second: the sweep aims
+    // past everything its chunk holds.
+    TestInternals::setInflow(double(1 << 30), 1.0);
+    policy.sweepNow();
+    CHECK(policy.threshold() == nuclear);
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - the maintenance thread decides every 100 ms, every 10 ms near the budget, sooner as bytes come in fast",
+          "[gdsf][budget][controller]")
+{
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+    using namespace std::chrono_literals;
+
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    // The bytes cached, known: 4 MiB more, counted and taken back on this thread.
+    constexpr int64_t kCounted = int64_t{4} << 20;
+    struct Restore {
+        ~Restore() {
+            L1Ledger::add(-kCounted);
+            GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory});
+        }
+    } restore;
+    L1Ledger::add(kCounted);
+    const auto cached = static_cast<size_t>(L1Ledger::read().cached());
+    // Two decisions without anything coming in: the rate they measure is 0.
+    std::this_thread::sleep_for(250ms);
+
+    // The time between decisions, five in a row, and how many of them `pred` holds for.
+    auto intervalsWhere = [](auto pred) {
+        int n = 0;
+        auto last = TestInternals::awaitDecision();
+        for (int i = 0; i < 5; ++i) {
+            const auto at = TestInternals::awaitDecision();
+            if (pred(at - last)) ++n;
+            last = at;
+        }
+        return n;
+    };
+
+    // Far under the budget: every 100 ms.
+    policy.configure({.max_memory = 4 * cached});
+    CHECK(intervalsWhere([](auto d) { return d >= 90ms; }) >= 3);
+    // At 95 % of it, still under: every 10 ms.
+    policy.configure({.max_memory = cached * 100 / 95});
+    CHECK(intervalsWhere([](auto d) { return d < 50ms; }) >= 3);
+
+    // Far under a budget 64 MiB above, and still far after what comes in here,
+    // while 64 KiB come in every ms (~60 MB/s): a decision before 1/64 of the
+    // budget (~1 MiB) comes in, about every 17 ms.
+    policy.configure({.max_memory = cached + (size_t{64} << 20)});
+    std::this_thread::sleep_for(250ms);
+    std::atomic<bool> coming{true};
+    std::thread inflow([&coming] {
+        int64_t added = 0;
+        while (coming.load(std::memory_order_relaxed)) {
+            L1Ledger::add(int64_t{64} << 10);
+            added += int64_t{64} << 10;
+            std::this_thread::sleep_for(1ms);
+        }
+        L1Ledger::add(-added);
+    });
+    std::this_thread::sleep_for(50ms);  // a window of the rate measured
+    const int fast = intervalsWhere([](auto d) { return d < 50ms; });
+    coming.store(false, std::memory_order_relaxed);
+    inflow.join();
+    CHECK(fast >= 3);
 
     resetAllTestRepos();
 }
@@ -1683,7 +1907,7 @@ TEST_CASE("GDSF - a forced pass is excluded from a concurrent sweep",
     }
 
     SECTION("[purge] it reads the cached bytes as it ends") {
-        PauseTickHook pause;  // only the pass reads them here
+        TestInternals::PauseController pause;  // only the pass reads them here
         policy.refreshCacheBytes();
         const uint64_t before = TestInternals::budgetCacheBytes();
 
@@ -1695,7 +1919,7 @@ TEST_CASE("GDSF - a forced pass is excluded from a concurrent sweep",
     }
 
     SECTION("[sweep-all] the pass reads the cached bytes as it ends") {
-        PauseTickHook pause;  // only the pass reads them here
+        TestInternals::PauseController pause;  // only the pass reads them here
         policy.refreshCacheBytes();
         const uint64_t before = TestInternals::budgetCacheBytes();
 

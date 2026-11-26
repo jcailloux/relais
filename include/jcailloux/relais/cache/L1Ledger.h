@@ -59,14 +59,18 @@ namespace jcailloux::relais::cache::detail {
 // buffers and counters), and what a request holds while it runs (coroutine
 // frames, a database result, an exception in flight).
 //
-// Two counters per thread, the bytes held and the bytes in transit, on the
-// thread's own cache line, written only by that thread: an update is a
-// relaxed load and store, never a read-modify-write, so it costs about a
-// nanosecond and moves no line between cores. A block freed on another thread
-// than the one that allocated it makes counters negative: only the sums mean
-// something. A thread that ends hands its counters to the next thread that
-// takes its id, so nothing is lost. A reading walks one line per thread, off
-// the request path.
+// Beside the bytes, the ticks: each store the L1 counts toward its
+// maintenance (GDSFPolicy::tickInsertion), in every build that sweeps, GDSF
+// or not. The maintenance thread reads them in the same walk.
+//
+// Three counters per thread, the bytes held, the bytes in transit and the
+// ticks, on the thread's own cache line, written only by that thread: an
+// update is a relaxed load and store, never a read-modify-write, so it costs
+// about a nanosecond and moves no line between cores. A block freed on another
+// thread than the one that allocated it makes counters negative: only the sums
+// mean something. A thread that ends hands its counters to the next thread
+// that takes its id, so nothing is lost: the sum of the ticks never goes back.
+// A reading walks one line per thread, off the request path.
 class L1Ledger {
 public:
     /// Adds `bytes` (negative on a release) to the bytes the calling thread
@@ -85,10 +89,17 @@ public:
         bump(c.transit, bytes);
     }
 
-    /// Both sums, read in one walk.
+    /// Counts `n` ticks on the calling thread's line.
+    static void tick(uint64_t n = 1) noexcept {
+        std::atomic_ref<uint64_t> c{counters().get().ticks};
+        c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    }
+
+    /// The sums, read in one walk.
     struct Reading {
         int64_t held = 0;     // the bytes the L1 holds
         int64_t transit = 0;  // the part of them it does not cache
+        uint64_t ticks = 0;   // the ticks counted since the process started
         /// The bytes the L1 caches.
         [[nodiscard]] int64_t cached() const noexcept { return held - transit; }
     };
@@ -107,12 +118,17 @@ public:
         counters().for_each([&r](Counters& c) {
             r.held += std::atomic_ref<int64_t>{c.held}.load(std::memory_order_relaxed);
             r.transit += std::atomic_ref<int64_t>{c.transit}.load(std::memory_order_relaxed);
+            r.ticks += std::atomic_ref<uint64_t>{c.ticks}.load(std::memory_order_relaxed);
         });
         return r;
     }
 
     /// The bytes the L1 holds (see read).
     [[nodiscard]] static int64_t sum() noexcept { return read().held; }
+
+    /// The ticks counted since the process started (see read). Each counter
+    /// only grows: a walk that comes after another reads no less.
+    [[nodiscard]] static uint64_t ticks() noexcept { return read().ticks; }
 
     /// The room a block of n requested bytes takes, read on it.
     static size_t room(size_t n, const void* block) noexcept {
@@ -123,6 +139,7 @@ private:
     struct Counters {
         int64_t held = 0;
         int64_t transit = 0;
+        uint64_t ticks = 0;
     };
 
     static void bump(int64_t& counter, int64_t bytes) noexcept {

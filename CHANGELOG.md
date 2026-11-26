@@ -184,6 +184,11 @@
   (GDSF builds), and with its expired entries, since only reads from the
   database brought on a sweep. Every write that stores its row in L1 now counts
   toward the next sweep, as a read does.
+- **An L1 over its memory budget stayed over it until something was stored**
+  (GDSF builds): only stores brought on a sweep, so a load of hits alone evicted
+  nothing. relais's maintenance thread now reads what the L1 caches every
+  100 ms, more often near the budget or while bytes come in fast, and sweeps
+  until it is back under it.
 - **The next sweeps evicted again what a sweep had evicted** while a reader
   still held a view of it (GDSF builds): an evicted entry is freed only once no
   reader holds it, and it counted against the memory budget until then. With

@@ -1,21 +1,26 @@
 /**
  * test_maintenance.cpp
  *
- * The maintenance thread: the global sweep runs on it, never on the thread
- * that ticks. No database: a registry entry of the test (a probe) records
- * each sweep it takes part in, and can hold it.
+ * The maintenance thread: it decides the sweeps and runs them, never the
+ * thread that ticks. No database: a registry entry of the test (a probe)
+ * records each sweep it takes part in, and can hold it. This build has no
+ * GDSF: the activity's sweeps only (the budget's are in test_gdsf.cpp).
  *
- *   1. A tick that asks for a sweep returns while the sweep runs elsewhere
+ *   1. A tick never runs a sweep: the maintenance thread does
  *   2. A cycle of ticks sweeps each chunk once
  *   3. A backlog is served up to one cycle
- *   4. A forced pass waiting for a sweep goes before the next one
- *   5. A sweep that throws is dropped, the next ones are served
- *   6. A reset drops the sweeps not served yet
- *   7. A requested pass returns at once, and goes before the next sweep
- *   8. Two requests made before the pass starts ask for one pass
- *   9. A request made during the pass asks for another
- *  10. A pass that throws is dropped, the next sweeps are served
- *  11. A reset drops the passes not served yet
+ *   4. Ticks short of a sweep's count ask for none
+ *   5. At most a cycle of the activity's sweeps per period
+ *   6. The ticks of every thread count, a thread that ended included
+ *   7. A forced pass waiting for a sweep goes before the next one
+ *   8. A sweep that throws is dropped, the next ones are served
+ *   9. A reset drops the sweeps not served yet
+ *  10. A requested pass returns at once, and goes before the next sweep
+ *  11. Two requests made before the pass starts ask for one pass
+ *  12. A request made during the pass asks for another
+ *  13. A pass that throws is dropped, the next sweeps are served
+ *  14. A reset drops the passes not served yet
+ *  15. The decisions' arithmetic: the wait, the target under pressure, the inflow
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -24,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <mutex>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -52,6 +58,7 @@ struct Probe {
         long chunk;
         std::thread::id thread;
         std::string thread_name;  // where the system names threads
+        std::chrono::steady_clock::time_point at;
     };
 
     static inline std::mutex mu;
@@ -70,7 +77,8 @@ struct Probe {
 #endif
         {
             std::lock_guard lock(mu);
-            sweeps.push_back({chunk, std::this_thread::get_id(), std::move(name)});
+            sweeps.push_back({chunk, std::this_thread::get_id(), std::move(name),
+                              std::chrono::steady_clock::now()});
         }
         entered.fetch_add(1);
         entered.notify_all();
@@ -135,7 +143,7 @@ void tick(size_t n) {
     for (size_t i = 0; i < n; ++i) GDSFPolicy::instance().tickInsertion();
 }
 
-size_t ticksPerSweep() { return GDSFPolicy::kCleanupMask + 1; }
+size_t ticksPerSweep() { return GDSFPolicy::kTicksPerSweep; }
 
 size_t chunkCount() {
     return static_cast<size_t>(GDSFPolicy::instance().chunkCount());
@@ -145,11 +153,11 @@ size_t chunkCount() {
 
 // #############################################################################
 //
-//  1. A tick that asks for a sweep returns while the sweep runs elsewhere
+//  1. A tick never runs a sweep: the maintenance thread does
 //
 // #############################################################################
 
-TEST_CASE("Maintenance - the tick that asks for a sweep does not run it",
+TEST_CASE("Maintenance - a tick never runs a sweep: the maintenance thread does",
           "[maintenance]")
 {
     Probe probe;
@@ -157,7 +165,7 @@ TEST_CASE("Maintenance - the tick that asks for a sweep does not run it",
 
     tick(ticksPerSweep() - 1);
     const auto t0 = std::chrono::steady_clock::now();
-    tick(1);  // asks for the sweep
+    tick(1);  // a sweep's count
     const auto tick_time = std::chrono::steady_clock::now() - t0;
 
     // The probe holds the sweep for 2 s: a tick that ran it would last as long.
@@ -222,7 +230,80 @@ TEST_CASE("Maintenance - a backlog is served up to one cycle",
 
 // #############################################################################
 //
-//  4. A forced pass waiting for a sweep goes before the next one
+//  4. Ticks short of a sweep's count ask for none
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - ticks short of a sweep's count ask for none",
+          "[maintenance]")
+{
+    Probe probe;
+
+    tick(ticksPerSweep() - 1);
+    GDSFPolicy::instance().decideNow();
+    // The decision asked for, and the next ones, a period apart.
+    std::this_thread::sleep_for(2 * GDSFPolicy::kActivityPeriod + 50ms);
+    CHECK(Probe::taken().empty());
+
+    tick(1);
+    GDSFPolicy::instance().awaitSweeps();
+    CHECK(Probe::taken().size() == 1);
+}
+
+// #############################################################################
+//
+//  5. At most a cycle of the activity's sweeps per period
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - at most a cycle of the activity's sweeps per period",
+          "[maintenance]")
+{
+    Probe probe;
+
+    tick(TestInternals::sweepCycleTicks());
+    GDSFPolicy::instance().awaitSweeps();
+    tick(TestInternals::sweepCycleTicks());
+    GDSFPolicy::instance().awaitSweeps();
+
+    const auto sweeps = Probe::taken();
+    REQUIRE(sweeps.size() == 2 * chunkCount());
+    for (size_t i = 0; i < sweeps.size(); ++i) {
+        CHECK(sweeps[i].chunk == static_cast<long>(i % chunkCount()));
+    }
+    // The second cycle waits for the end of the period the first one opened,
+    // a few microseconds before the first sweep.
+    CHECK(sweeps[chunkCount()].at - sweeps.front().at >= GDSFPolicy::kActivityPeriod - 5ms);
+}
+
+// #############################################################################
+//
+//  6. The ticks of every thread count, a thread that ended included
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - the ticks of every thread count, a thread that ended included",
+          "[maintenance]")
+{
+    Probe probe;
+    const uint64_t before = GDSFPolicy::instance().ticks();
+
+    // A sweep's count, split between threads that end before the sweep.
+    constexpr size_t kThreads = 4;
+    const size_t each = ticksPerSweep() / kThreads;
+    REQUIRE(each * kThreads == ticksPerSweep());
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < kThreads; ++t) threads.emplace_back([each] { tick(each); });
+    for (auto& thread : threads) thread.join();
+
+    CHECK(GDSFPolicy::instance().ticks() == before + ticksPerSweep());
+    GDSFPolicy::instance().awaitSweeps();
+    CHECK(Probe::taken().size() == 1);
+}
+
+// #############################################################################
+//
+//  7. A forced pass waiting for a sweep goes before the next one
 //
 // #############################################################################
 
@@ -264,7 +345,7 @@ TEST_CASE("Maintenance - a forced pass waiting for a sweep goes before the next 
 
 // #############################################################################
 //
-//  5. A sweep that throws is dropped, the next ones are served
+//  8. A sweep that throws is dropped, the next ones are served
 //
 // #############################################################################
 
@@ -298,7 +379,7 @@ TEST_CASE("Maintenance - a sweep that throws is logged, and the next ones are se
 
 // #############################################################################
 //
-//  6. A reset drops the sweeps not served yet
+//  9. A reset drops the sweeps not served yet
 //
 // #############################################################################
 
@@ -327,7 +408,7 @@ TEST_CASE("Maintenance - a reset drops the sweeps not served yet",
 
 // #############################################################################
 //
-//  7. A requested pass returns at once, and goes before the next sweep
+//  10. A requested pass returns at once, and goes before the next sweep
 //
 // #############################################################################
 
@@ -367,7 +448,7 @@ TEST_CASE("Maintenance - a requested pass returns at once, and goes before the n
 
 // #############################################################################
 //
-//  8. Two requests made before the pass starts ask for one pass
+//  11. Two requests made before the pass starts ask for one pass
 //
 // #############################################################################
 
@@ -389,7 +470,7 @@ TEST_CASE("Maintenance - two requests made before the pass starts ask for one pa
 
 // #############################################################################
 //
-//  9. A request made during the pass asks for another
+//  12. A request made during the pass asks for another
 //
 // #############################################################################
 
@@ -414,7 +495,7 @@ TEST_CASE("Maintenance - a request made during the pass asks for another",
 
 // #############################################################################
 //
-//  10. A pass that throws is dropped, the next sweeps are served
+//  13. A pass that throws is dropped, the next sweeps are served
 //
 // #############################################################################
 
@@ -443,7 +524,7 @@ TEST_CASE("Maintenance - a pass that throws is logged, and the next sweeps are s
 
 // #############################################################################
 //
-//  11. A reset drops the passes not served yet
+//  14. A reset drops the passes not served yet
 //
 // #############################################################################
 
@@ -473,4 +554,62 @@ TEST_CASE("Maintenance - a reset drops the passes not served yet",
     requestPass();
     GDSFPolicy::instance().awaitSweeps();
     CHECK(Probe::taken().size() == 1 + chunkCount());
+}
+
+// #############################################################################
+//
+//  15. The decisions' arithmetic: the wait, the target under pressure, the inflow
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - the decisions' arithmetic",
+          "[maintenance][controller]")
+{
+    namespace detail = jcailloux::relais::cache::detail;
+
+    SECTION("[controller] a decision every 100 ms, every 10 ms from 90 % of the budget") {
+        CHECK(detail::decisionWait(0, 0, 0.0) == 100ms);
+        CHECK(detail::decisionWait(size_t{1} << 30, 0, 1e9) == 100ms);  // no budget
+        CHECK(detail::decisionWait(899, 1000, 0.0) == 100ms);
+        CHECK(detail::decisionWait(900, 1000, 0.0) == 10ms);
+        CHECK(detail::decisionWait(2000, 1000, 0.0) == 10ms);
+    }
+
+    SECTION("[controller] sooner while bytes come in fast: 1/64 of the budget, 1 ms at least") {
+        constexpr size_t kBudget = size_t{64} << 20;  // 1/64: 1 MiB
+        constexpr double kMiB = double(1 << 20);
+        CHECK(detail::decisionWait(0, kBudget, 1 * kMiB) == 100ms);    // 1 s: no sooner
+        CHECK(detail::decisionWait(0, kBudget, 20 * kMiB) == 50ms);
+        CHECK(detail::decisionWait(0, kBudget, 200 * kMiB) == 5ms);
+        CHECK(detail::decisionWait(kBudget, kBudget, 20 * kMiB) == 10ms);  // near: 10 ms already
+        CHECK(detail::decisionWait(kBudget, kBudget, 200 * kMiB) == 5ms);
+        CHECK(detail::decisionWait(0, kBudget, 4096 * kMiB) == 1ms);   // 0.24 ms: the floor
+    }
+
+    SECTION("[controller] under pressure, the overshoot and what comes in during a sweep") {
+        CHECK(detail::evictionTarget(1000, 1000, 1e6, 0.01) == 0);  // at the budget
+        CHECK(detail::evictionTarget(1500, 0, 1e6, 0.01) == 0);     // no budget
+        CHECK(detail::evictionTarget(1500, 1000, 0.0, 0.01) == 500);
+        CHECK(detail::evictionTarget(1500, 1000, 1e6, 0.0) == 500);
+        CHECK(detail::evictionTarget(1500, 1000, 1e6, 0.01) == 500 + 10'000);
+    }
+
+    SECTION("[controller] the inflow: the cached bytes gained and what the sweeps evicted, per second") {
+        detail::InflowMeter meter;
+        const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours{1};
+        auto near = [](double a, double b) { return std::abs(a - b) < 1.0; };
+
+        meter.measure(10'000, 0, t0);
+        meter.measure(11'000, 0, t0 + 4ms);  // the window is open: no rate yet
+        CHECK(meter.rate() == 0.0);
+        // 500 bytes more than at the start, 1500 evicted: 2000 came in over 10 ms.
+        meter.measure(10'500, 1'500, t0 + 10ms);
+        CHECK(near(meter.rate(), 200'000.0));
+        // A new window opens: the last one closed stays.
+        meter.measure(10'500, 0, t0 + 11ms);
+        CHECK(near(meter.rate(), 200'000.0));
+        // More left than came in: nothing comes in.
+        meter.measure(9'500, 0, t0 + 21ms);
+        CHECK(meter.rate() == 0.0);
+    }
 }
