@@ -494,25 +494,30 @@ public:
                     });
             }
 
-            if (removed > 0) map_.reclaim();
-
             // Post-sweep: apply ghost decays + insertions. The buckets they
-            // rewrite are retired in transit, as the evictions are.
+            // rewrite are retired in transit, as the evictions are. What the
+            // sweep retires is freed by the epoch's advances (see
+            // GDSFPolicy::advanceEpochLocked).
             if constexpr (kHasGDSF) {
                 auto in_transit = map_.retiresInTransit();
+                size_t done = 0;
                 for (auto& gd : ghost_decays) {
-                    // update_ghost runs under its caller's guard: during a
-                    // growth, it copies buckets and walks overflow links that
-                    // writers retire meanwhile. One guard per ghost: held
-                    // across the loop, it would hold back the reclamation of
-                    // everything retired meanwhile.
-                    auto guard = epoch::EpochGuard::acquire();
-                    map_.update_ghost(gd.key, [&gd](TaggedEntry te) {
-                        return te.withGhostCount(gd.decayed_count);
-                    });
+                    {
+                        // update_ghost runs under its caller's guard: during a
+                        // growth, it copies buckets and walks overflow links
+                        // that writers retire meanwhile. One guard per ghost:
+                        // held across the loop, it would hold back the
+                        // reclamation of everything retired meanwhile.
+                        auto guard = epoch::EpochGuard::acquire();
+                        map_.update_ghost(gd.key, [&gd](TaggedEntry te) {
+                            return te.withGhostCount(gd.decayed_count);
+                        });
+                    }
+                    if (++done % Map::kMorselRemovals == 0) GDSFPolicy::betweenMorsels();
                 }
                 for (auto& gc : candidates) {
                     map_.insert_ghost(gc.key, gc.count, gc.bytes, gc.flags);
+                    if (++done % Map::kMorselRemovals == 0) GDSFPolicy::betweenMorsels();
                 }
             }
 
@@ -534,7 +539,7 @@ public:
                     te.template asReal<typename Map::EntryHeader>());
                 return pred(key, std::as_const(ce->value));
             });
-        if (removed > 0) map_.reclaim();
+        // Freed by this thread's next retires, once the epoch has moved twice.
         return removed;
     }
 

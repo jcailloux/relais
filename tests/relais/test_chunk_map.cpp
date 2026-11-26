@@ -412,42 +412,84 @@ struct Freed {
 
 }  // namespace
 
-// A thread frees what it retired once the epoch has advanced past the epoch
-// of its list. Between full updates, Retire advances the epoch in steps: one
-// every 10 retires, each checking the announcements of 8 workers, and the
-// step after the last one advances it. A full update (reclaim, collect)
-// advances it at once, as a sweep does twice in each L1 it removes from. One
-// thread retires alone here: what it frees depends on its own retires only.
-TEST_CASE("epoch - after full epoch updates, a thread frees what it retires within a scan and a step",
+// A thread frees what it retired once the epoch has moved twice past it: its
+// lists are then ready, and its retires free them a block or two each. With
+// no advancer (no repository runs a maintenance thread here), Retire advances
+// the epoch in steps: one every 10 retires, each checking the announcements
+// of 8 workers, and the step after the last one advances it. A full update
+// (reclaim, collect, an advancer's) advances it at once; the steps go on from
+// the epoch it reached. One thread retires alone here: what it frees depends
+// on its own retires only.
+TEST_CASE("epoch - after full epoch updates, a thread's steps move the epoch again within a scan and a step",
           "[chunkmap][epoch]") {
     epoch::memory_pool<Freed> pool;
     auto& ep = epoch::internal::get_epoch();
+    REQUIRE_FALSE(ep.has_advancer());
     constexpr long kStep = 10;
-    auto retiresUntilFree = [&] {
-        const long before = Freed::count;
+    auto retire = [&] { pool.Retire(pool.New()); };
+    auto retiresUntilMove = [&] {
+        const long from = ep.get_current();
         long n = 0;
-        while (Freed::count == before && n < 1'000'000) {
-            pool.Retire(pool.New());
+        while (ep.get_current() == from && n < 1'000'000) {
+            retire();
             ++n;
         }
         return n;
     };
 
-    // The lists turn over; the next count starts right after a free. The
+    // The lists turn over; the next count starts right after a move. The
     // thread has its worker id from its first retire on.
-    for (long i = 0; i < 100'000; ++i) pool.Retire(pool.New());
+    for (long i = 0; i < 100'000; ++i) retire();
     const long scan = kStep * ((epoch::internal::num_workers() + 7) / 8 + 1);
-    REQUIRE(retiresUntilFree() <= scan);
+    REQUIRE(retiresUntilMove() <= scan);
 
     for (int updates : {0, 1, 2, 20, 200}) {
         INFO(updates << " full updates, a scan of " << scan << " retires");
         const long epoch_before = ep.get_current();
+        const long freed_before = Freed::count;
         for (int u = 0; u < updates; ++u) ep.update_epoch();
         REQUIRE(ep.get_current() == epoch_before + updates);  // no reader held it
-        // Frees the list retired before the updates, if any.
-        pool.Retire(pool.New());
-        const long n = retiresUntilFree();
+        // The steps go on from the epoch the updates reached: the next move
+        // comes within a scan, and a step that catches up.
+        const long n = retiresUntilMove();
         if (updates == 0) CHECK(n <= scan);
         else CHECK(n <= scan + kStep);
+        // What was retired before the updates was ready, and freed meanwhile.
+        if (updates > 0) CHECK(Freed::count > freed_before);
     }
+}
+
+// What the epoch moved past twice is ready: each retire frees one block of
+// it, two while more are ready than retired since, never a whole list at
+// once. The retire's work stays constant, and the allocator gets a block back
+// for each it hands out.
+TEST_CASE("epoch - a retire frees a block or two of what is ready, not a whole list",
+          "[chunkmap][epoch]") {
+    epoch::memory_pool<Freed> pool;
+    auto& ep = epoch::internal::get_epoch();
+    REQUIRE_FALSE(ep.has_advancer());
+    // This thread is the advancer: a retire takes no step, the epoch moves by
+    // the updates here only.
+    ep.attach_advancer();
+    struct Detach {
+        ~Detach() { epoch::internal::get_epoch().detach_advancer(); }
+    } detach;
+    auto retire = [&] { pool.Retire(pool.New()); };
+
+    // A thousand blocks and one in the lists, none ready.
+    retire();
+    const long freed_at_start = Freed::count;
+    constexpr long kBlocks = 1000;
+    for (long i = 0; i < kBlocks; ++i) retire();
+    REQUIRE(Freed::count == freed_at_start);
+
+    // Two moves past them: the next retire readies them all, and frees two.
+    for (int u = 0; u < 2; ++u) REQUIRE(ep.update_epoch());
+    retire();
+    CHECK(Freed::count - freed_at_start == 2);
+
+    // Then one or two per retire: all of them within as many retires, and no
+    // more (the epoch did not move again).
+    for (long i = 0; i < kBlocks; ++i) retire();
+    CHECK(Freed::count - freed_at_start == kBlocks + 1);
 }

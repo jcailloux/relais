@@ -1,9 +1,23 @@
 // Vendored from cmuparlay's parlayhash (MIT, see LICENSE) and changed for
-// relais. Among the changes, one that alters when retired blocks are freed:
+// relais. Among the changes, those that alter when retired blocks are freed:
 //   - update_epoch_steps starts a new scan from the current epoch when a full
 //     update_epoch advanced it meanwhile (upstream catches up one epoch per
 //     scan of the announcements, and advances nothing meanwhile: after K full
-//     updates, no thread frees what it retires for K + 1 scans, not one).
+//     updates, no thread frees what it retires for K + 1 scans, not one);
+//   - an advancer, a thread attached to advance the epoch for every worker
+//     (see attach_advancer), relieves Retire of its steps: while one is
+//     attached, a worker steps only after it retired fallback_retires blocks
+//     into a pool without seeing the epoch move (upstream steps every 10
+//     retires, and starts each scan of the announcements with a membarrier);
+//     each worker counts its retires, which the advancer reads;
+//   - a worker readies both its lists when the epoch moved twice since its
+//     current list started (upstream frees the older one only, and the other
+//     one an epoch later, at the worker's next retire then);
+//   - what is ready is freed a block or two per retire, not a list at once
+//     (upstream frees the older list as it turns over): a retire's work stays
+//     constant, with lists of thousands of blocks between two advances, and a
+//     caller that retires under a guard does not hold the epoch back while a
+//     list is freed; the allocator gets a block back for each it hands out.
 
 // ***************************
 // Epoch-based memory reclamation
@@ -142,7 +156,10 @@ struct alignas(64) epoch_s {
 
   struct alignas(64) announce_slot {
     std::atomic<long> last;
-    announce_slot() : last(-1l) {}
+    // The blocks the worker retired, every pool together: written by the
+    // worker alone, summed by an advancer (see retires).
+    std::atomic<unsigned long> retired;
+    announce_slot() : last(-1l), retired(0) {}
   };
 
   std::vector<announce_slot> announcements;
@@ -160,6 +177,9 @@ struct alignas(64) epoch_s {
   static inline thread_local int tl_cached_ticket = -1;
 
   std::atomic<long> current_epoch;
+  // The advancers attached (see attach_advancer), read by every Retire beside
+  // the epoch.
+  std::atomic<int> advancers{0};
   epoch_s() :
     announcements(std::vector<announce_slot>(max_num_workers)),
     current_epoch(0),
@@ -255,6 +275,37 @@ struct alignas(64) epoch_s {
 
   void unannounce_ticket(int t) { release_ticket(t); }
 
+  // An advancer is a thread that advances the epoch for every worker, by full
+  // update_epoch calls about every advancer_period retires of the process,
+  // and frees its own retire lists as it goes (memory_pool::release_retired).
+  // While one is attached, Retire pushes, frees a block or two of what is
+  // ready, and takes no step: no membarrier, no scan of the announcements on
+  // a worker's path. A worker that retired memory_pool::fallback_retires
+  // blocks into a pool without seeing the epoch move (no advancer runs, or
+  // none advances) steps again until it moves.
+  static constexpr unsigned long advancer_period = 4096;
+
+  void attach_advancer() { advancers.fetch_add(1); }
+  void detach_advancer() { advancers.fetch_sub(1); }
+  bool has_advancer() { return advancers.load(std::memory_order_relaxed) > 0; }
+
+  // Counts a block retired by worker `id`, on its own slot.
+  void count_retire(size_t id) {
+    std::atomic<unsigned long>& r = announcements[id].retired;
+    r.store(r.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+
+  // The blocks every worker retired so far. Never goes back: a slot is never
+  // reset, a worker id taken again counts on.
+  unsigned long retires() {
+    int workers = num_workers();
+    if (workers > max_num_workers) workers = max_num_workers;
+    unsigned long sum = 0;
+    for (int i = 0; i < workers; i++)
+      sum += announcements[i].retired.load(std::memory_order_relaxed);
+    return sum;
+  }
+
   // top 16 bits are used for the process id, and the bottom 48 for
   // the epoch number
   using state = size_t;
@@ -311,8 +362,10 @@ struct alignas(64) epoch_s {
     return current_state;
   }
 
-  // this version does the full sweep
-  void update_epoch() {
+  // this version does the full sweep. Returns false when a worker or a ticket
+  // still in an earlier epoch held it back; true when it advanced, by this
+  // call or another one.
+  bool update_epoch() {
     long current_e = get_current();
     epoch_barrier();
 
@@ -327,14 +380,14 @@ struct alignas(64) epoch_s {
       }
       for (int i=0; i < workers; i++)
 	if ((announcements[i].last != -1l) && announcements[i].last < current_e)
-	  return;
+	  return false;
     } while (num_workers() != workers); // this is unlikely to loop
 
     // Scan only allocated tickets (high-water mark) before incrementing epoch
     int hw = ticket_high_water.load(std::memory_order_seq_cst);
     for (int t = 0; t < hw; t++) {
       long te = tickets[t].epoch.load(std::memory_order_acquire);
-      if (te != -1l && te < current_e) return;
+      if (te != -1l && te < current_e) return false;
     }
 
     // if so then increment current epoch
@@ -342,6 +395,7 @@ struct alignas(64) epoch_s {
     if (current_epoch.compare_exchange_strong(current_e, current_e+1)) {
       for (const auto h : after_epoch_hooks) h();
     }
+    return true;
   }
 };
 
@@ -386,12 +440,15 @@ private:
   struct alignas(256) old_current {
     std::vector<wrapper*> old;      // retired items from previous epoch
     std::vector<wrapper*> current;  // retired items from current epoch
+    std::vector<wrapper*> ready;    // no reader can see them: freed a few per retire
     long epoch; // epoch on last retire, updated on a retire
     long retire_count; // number of retires so far, reset on updating the epoch
+    long unmoved = 0; // retires since the lists last saw the epoch move
     epoch_s::state e_state;
     // each list's array as last reported: its capacity, and its room
     size_t old_capacity = 0, old_room = 0;
     size_t current_capacity = 0, current_room = 0;
+    size_t ready_capacity = 0, ready_room = 0;
     // what each list holds as reported to the transit ledger: the blocks
     // retired while the worker weighed its retires
     int64_t old_transit = 0, current_transit = 0;
@@ -415,12 +472,16 @@ private:
   // The current list moved to a larger array: reports the change of room. A
   // list never shrinks (clear keeps the capacity), so nothing else changes it.
   void report_current_list(old_current& pid) {
-    pid.current_capacity = pid.current.capacity();
+    report_list(pid.current, pid.current_capacity, pid.current_room);
+  }
+
+  void report_list(std::vector<wrapper*>& list, size_t& capacity, size_t& reported_room) {
+    capacity = list.capacity();
     const pool_accounting<T>* a = accounting_.load(std::memory_order_relaxed);
     if (a == nullptr) return;
-    size_t room = a->ledger->room(pid.current_capacity * sizeof(wrapper*), pid.current.data());
-    a->ledger->add((int64_t) room - (int64_t) pid.current_room);
-    pid.current_room = room;
+    size_t room = a->ledger->room(capacity * sizeof(wrapper*), list.data());
+    a->ledger->add((int64_t) room - (int64_t) reported_room);
+    reported_room = room;
   }
 
   // A block a weighing worker retires: in transit until it is destroyed.
@@ -461,23 +522,72 @@ private:
     lst.clear();
   }
 
-  void advance_epoch(int i, old_current& pid) {
-    int delay = 0;
+  // Moves the blocks of `list` to the ready list, which frees them a few per
+  // retire (see free_ready). What they hold in transit has left it.
+  void move_to_ready(old_current& pid, std::vector<wrapper*>& list,
+                     size_t& capacity, size_t& room) {
+    if (list.empty()) return;
+    if (pid.ready.empty()) {
+      std::swap(pid.ready, list);
+      std::swap(pid.ready_capacity, capacity);
+      std::swap(pid.ready_room, room);
+      return;
+    }
+    for (wrapper* w : list) pid.ready.push_back(w);
+    list.clear();
+    if (pid.ready.capacity() != pid.ready_capacity)
+      report_list(pid.ready, pid.ready_capacity, pid.ready_room);
+  }
+
+  // Frees up to `n` blocks of the ready list.
+  void free_ready(old_current& pid, size_t n) {
+    for (; n > 0 && !pid.ready.empty(); --n) {
+      wrapper* w = pid.ready.back();
+      pid.ready.pop_back();
+      report_block(w->value, w, -1);
+      w->value.~T();
+      free_wrapper(w);
+    }
+  }
+
+  // Once the epoch has moved since the current list started (at pid.epoch),
+  // readies the old list, retired before that, and makes the current one
+  // old. A block of the current list was retired once no reader could reach
+  // it, so every reader that may still see it announced pid.epoch or before:
+  // once the epoch moved twice, none is left, and both lists are ready.
+  // `at_once`: frees them instead, for a caller that frees all it can.
+  void rotate(old_current& pid, bool at_once = false) {
     long current = get_epoch().get_current();
-    if (pid.epoch + delay < current) {
-      release_transit(pid.old_transit);
-      clear_list(pid.old);
+    if (pid.epoch >= current) return;
+    release_transit(pid.old_transit);
+    if (at_once) clear_list(pid.old);
+    else move_to_ready(pid, pid.old, pid.old_capacity, pid.old_room);
+    if (pid.epoch + 1 < current) {
+      release_transit(pid.current_transit);
+      if (at_once) clear_list(pid.current);
+      else move_to_ready(pid, pid.current, pid.current_capacity, pid.current_room);
+    } else {
       std::swap(pid.old, pid.current);
       std::swap(pid.old_capacity, pid.current_capacity);
       std::swap(pid.old_room, pid.current_room);
       std::swap(pid.old_transit, pid.current_transit);
-      pid.epoch = current;
     }
+    pid.epoch = current;
+    pid.unmoved = 0;
+  }
+
+  void advance_epoch(int i, old_current& pid) {
+    rotate(pid);
+    epoch_s& ep = get_epoch();
+    ep.count_retire(i);
+    // An advancer moves the epoch: no step, unless these lists waited
+    // fallback_retires retires for it to move.
+    if (ep.has_advancer() && ++pid.unmoved <= fallback_retires) return;
     // a heuristic
     long update_threshold = 10;
     if (++pid.retire_count == update_threshold) {
       pid.retire_count = 0;
-      pid.e_state = get_epoch().update_epoch_steps(pid.e_state, 8);
+      pid.e_state = ep.update_epoch_steps(pid.e_state, 8);
     }
   }
 
@@ -512,6 +622,11 @@ private:
   }
 
  public:
+  // The retires a worker makes into the pool without seeing the epoch move,
+  // an advancer attached, before it steps again (see attach_advancer): four
+  // of the advancer's periods.
+  static constexpr long fallback_retires = 4 * (long) epoch_s::advancer_period;
+
   memory_pool() {
     long workers = max_num_workers;
     pools = std::vector<old_current>(workers);
@@ -558,6 +673,11 @@ private:
     pid.current.push_back(w);
     if (pid.current.capacity() != pid.current_capacity) report_current_list(pid);
     if (pid.weighs) report_transit(pid, *p, w);
+    // One block freed per block retired, two while more are ready than
+    // retired since: the ready list empties before the next turn. A whole
+    // list at once would overflow the allocator's per-thread cache, and hold
+    // the epoch back while the caller holds a guard.
+    free_ready(pid, pid.ready.size() > pid.current.size() ? 2 : 1);
   }
 
   // From now on, while `on`, what the calling worker retires is reported to
@@ -598,6 +718,7 @@ private:
       clear_list(pools[i].old);
       release_transit(pools[i].current_transit);
       clear_list(pools[i].current);
+      clear_list(pools[i].ready);
     }
   }
 
@@ -605,8 +726,9 @@ private:
   // Advances the epoch and reclaims objects that have passed the safety window.
   void collect() {
     get_epoch().update_epoch();
-    auto i = worker_id();
-    advance_epoch(i, pools[i]);
+    old_current& pid = pools[worker_id()];
+    free_ready(pid, pid.ready.size());
+    rotate(pid, true);
   }
 
   // Immediately reclaim all retired entries that are safe to free.
@@ -616,10 +738,22 @@ private:
   void reclaim() {
     auto& ep = get_epoch();
     auto i = worker_id();
+    free_ready(pools[i], pools[i].ready.size());
     for (int round = 0; round < 2; ++round) {
       ep.update_epoch();
-      advance_epoch(i, pools[i]);
+      rotate(pools[i], true);
     }
+  }
+
+  // Frees what the calling worker retired into the pool and no reader can
+  // still see, all of it at once: for an advancer, which frees its own lists
+  // after each advance, under no guard, not at its next retires. Returns
+  // whether they still hold blocks, which the next advances free.
+  bool release_retired() {
+    old_current& pid = pools[worker_id()];
+    free_ready(pid, pid.ready.size());
+    rotate(pid, true);
+    return !pid.old.empty() || !pid.current.empty();
   }
 
   void stats() {}

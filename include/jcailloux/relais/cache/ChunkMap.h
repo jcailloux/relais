@@ -448,6 +448,20 @@ public:
     // bucket copied meanwhile to a larger version is followed into the buckets
     // it was split into (see MapType::current_version). A chunk is a prefix
     // of the key's hash as long as the version has n_chunks buckets or more.
+    //
+    // A cleanup reads its buckets in morsels, each under a guard of its own:
+    // one guard through a whole chunk (hundreds of milliseconds on a large
+    // cache) would hold back the epoch, and the release of everything every
+    // thread retires, for as long. Between two morsels, and every so many
+    // removals, the maintenance thread looks at the epoch
+    // (GDSFPolicy::betweenMorsels). What the predicate keeps of an entry
+    // outlives the morsel: the keys to remove are copied out of the table.
+
+    /// The buckets a cleanup reads under one guard: about a millisecond.
+    static constexpr long kMorselBuckets = 4096;
+    /// The removals a cleanup makes between two looks at the epoch, each
+    /// under its own guard.
+    static constexpr size_t kMorselRemovals = 4096;
 
     /// Cleanup a specific chunk of buckets. Pred: bool(const K&, TaggedEntry).
     /// Returns number of entries removed.
@@ -463,12 +477,9 @@ public:
             const long start = chunk * chunk_size;
             const long end = std::min(start + chunk_size, nb);
             scanStarts(chunk);
-            for (long i = start; i < end; ++i) {
-                MapType::prefetch_bucket(tv, i + 1);
-                MapType::for_each_bucket(tv, i, [&](const K& key, TaggedEntry te) {
-                    if (pred(key, te)) to_remove.push_back(key);
-                });
-            }
+            scanMorsels(guard, tv, start, end, [&](const K& key, TaggedEntry te) {
+                if (pred(key, te)) to_remove.push_back(key);
+            });
         }
 
         return removeAll(to_remove);
@@ -497,28 +508,23 @@ public:
             auto* tv = map_.current_version();
             const long nb = MapType::num_buckets(tv);
             scanStarts(-1);
-            for (long i = 0; i < nb; ++i) {
-                MapType::prefetch_bucket(tv, i + 1);
-                MapType::for_each_bucket(tv, i, [&](const K& key, TaggedEntry te) {
-                    if (pred(key, te)) to_remove.push_back(key);
-                });
-            }
+            scanMorsels(guard, tv, 0, nb, [&](const K& key, TaggedEntry te) {
+                if (pred(key, te)) to_remove.push_back(key);
+            });
         }
         return removeAll(to_remove);
     }
 
-    /// Visit every entry, read-only, under one epoch guard.
-    /// Fn: void(const K&, TaggedEntry). Linear in the table.
+    /// Visit every entry, read-only, in morsels as a cleanup reads them: an
+    /// entry is valid for the call that visits it. Fn: void(const K&,
+    /// TaggedEntry). Linear in the table.
     template<typename Fn>
     void for_each(Fn&& fn) {
         auto guard = epoch::EpochGuard::acquire();
         auto* tv = map_.current_version();
         const long nb = MapType::num_buckets(tv);
         scanStarts(-1);
-        for (long i = 0; i < nb; ++i) {
-            MapType::prefetch_bucket(tv, i + 1);
-            MapType::for_each_bucket(tv, i, fn);
-        }
+        scanMorsels(guard, tv, 0, nb, fn);
     }
 
     /// While it lives, what the calling thread retires from this map's pools
@@ -554,6 +560,20 @@ public:
     };
 
     [[nodiscard]] RetiresInTransit retiresInTransit() { return RetiresInTransit{*this}; }
+
+    /// Frees what the calling thread retired from the map's pools (its
+    /// entries, parlay's links and, for keys kept behind a pointer, its
+    /// nodes) and no reader can still see, as its next retire into each
+    /// would. For the maintenance thread, which frees what its sweeps retired
+    /// after each advance of the epoch, not at its next sweep. Returns
+    /// whether its lists there still hold blocks. Pools shared by the maps of
+    /// one key type are freed by any of them.
+    bool releaseRetired() {
+        bool held = pool_.release_retired();
+        held = map_.m.link_pool->release_retired() || held;
+        if constexpr (kIndirectKeys) held = map_.entries_.data_pool->release_retired() || held;
+        return held;
+    }
 
     /// Force a GC cycle on the epoch pool.
     void collect() {
@@ -599,11 +619,34 @@ private:
     /// the L1 caches drop as the keys go.
     size_t removeAll(const LedgerList<K, kCountsBytes>& keys) {
         auto in_transit = retiresInTransit();
-        size_t removed = 0;
+        size_t removed = 0, done = 0;
         for (const auto& key : keys) {
             if (remove(key)) ++removed;
+            if (++done % kMorselRemovals == 0) GDSFPolicy::betweenMorsels();
         }
         return removed;
+    }
+
+    /// Reads buckets [start, end) of version `tv` into f(key, te), a morsel of
+    /// kMorselBuckets under each guard: `guard`, held as it starts, is
+    /// released and taken again between two, where the maintenance thread
+    /// looks at the epoch. `tv` stays allocated meanwhile (see
+    /// MapType::current_version).
+    template<typename F>
+    static void scanMorsels(epoch::EpochGuard& guard, typename MapType::table_version* tv,
+                            long start, long end, F&& f) {
+        for (long from = start; from < end; from += kMorselBuckets) {
+            if (from != start) {
+                guard = epoch::EpochGuard{};
+                GDSFPolicy::betweenMorsels();
+                guard = epoch::EpochGuard::acquire();
+            }
+            const long to = std::min(from + kMorselBuckets, end);
+            for (long i = from; i < to; ++i) {
+                MapType::prefetch_bucket(tv, i + 1);
+                MapType::for_each_bucket(tv, i, f);
+            }
+        }
     }
 
     // The table, which reports its versions to the L1 ledger when entries are

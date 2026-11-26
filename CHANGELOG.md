@@ -77,6 +77,16 @@
   them. The optional members `pinThread` and `detached` let an adapter check
   the thread relais runs on, and drop relais's pending timers once it has
   left.
+- **Requests no longer make system calls to free the L1's memory.** A value a
+  request replaces, evicts or serves uncached is freed once no reader can
+  still see it. To find out, the requests themselves scanned the threads,
+  every few dozen such values, with a `membarrier` system call, which
+  interrupts every core running a thread of the process: up to hundreds of
+  thousands per second under a heavy load of writes. `relais-sweep` now does
+  it, once per 4096 values and at most once per millisecond, and not at all
+  at rest; a long sweep no longer holds back, for as long as it lasts, the
+  release of what the other threads replace. A process without
+  `relais-sweep` (no repository with GDSF or an `l1_ttl`) keeps the old way.
 
 ### Deprecated
 

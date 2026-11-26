@@ -195,6 +195,8 @@ namespace parlay {
     // of the range it computed on its version, whatever growth completes
     // meanwhile. Loading the current version again per bucket would not: once
     // a growth completes, bucket i of the larger version holds other keys.
+    // The scan may release its guard between two buckets and take another:
+    // a version stays allocated until the map is cleared.
     using table_version = typename map::table_version;
 
     table_version* current_version() { return m.current_table(); }
@@ -202,7 +204,7 @@ namespace parlay {
     static long num_buckets(const table_version* t) { return (long) t->size; }
 
     // Iterate the entries of bucket i of version t. Callback: f(const K&, V&).
-    // The caller holds an epoch guard taken before it loaded t.
+    // The caller holds an epoch guard while it reads the bucket.
     template<typename F>
     static void for_each_bucket(table_version* t, long i, F&& f) {
         map::for_each_bucket_rec(t, i, [&](const auto& entry) {

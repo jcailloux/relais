@@ -312,7 +312,9 @@ struct TestInternals {
     }
 
     /// Destroy all deferred entries in the epoch pool.
-    /// Only safe after resetEntityCacheState (map is empty).
+    /// Only safe after resetEntityCacheState (map is empty), the sweeps
+    /// excluded (HoldSweepExclusion): the maintenance thread frees its own
+    /// lists under the exclusion.
     template<typename Repo>
     static void clearEntityCachePools() {
         auto& cache = Repo::cache();
@@ -322,9 +324,12 @@ struct TestInternals {
     /// Free every retired block of a map's pools, from every thread's retire
     /// list: its entries, parlay's links and, for keys kept behind a pointer,
     /// its nodes (pools shared by the maps of one key type). Only safe while no
-    /// thread reads a map of that key type.
+    /// thread reads a map of that key type. Excluded from the sweeps, as a
+    /// pass is: the maintenance thread frees its own lists under the
+    /// exclusion.
     template<typename Map>
     static void freeRetired(Map& map) {
+        auto exclusion = jcailloux::relais::cache::GDSFPolicy::instance().lockForPass();
         map.pool_.clear();
         map.map_.m.link_pool->clear();
         if constexpr (Map::kIndirectKeys) map.map_.entries_.data_pool->clear();
@@ -539,6 +544,24 @@ struct TestInternals {
         }
         PauseController(const PauseController&) = delete;
         PauseController& operator=(const PauseController&) = delete;
+    };
+
+    /// For its scope, the maintenance thread stays the epoch's advancer and
+    /// does not advance it, as an advancer that runs late: the threads that
+    /// retire take no step until they waited long enough. Waits for the
+    /// advance in progress.
+    struct PauseAdvancer {
+        PauseAdvancer() {
+            using Policy = jcailloux::relais::cache::GDSFPolicy;
+            Policy::advancer_paused_for_testing_.store(true, std::memory_order_relaxed);
+            (void)Policy::instance().lockForPass();
+        }
+        ~PauseAdvancer() {
+            jcailloux::relais::cache::GDSFPolicy::advancer_paused_for_testing_.store(
+                false, std::memory_order_relaxed);
+        }
+        PauseAdvancer(const PauseAdvancer&) = delete;
+        PauseAdvancer& operator=(const PauseAdvancer&) = delete;
     };
 
     /// Holds the sweep exclusion for its scope, as a sweep in progress does:

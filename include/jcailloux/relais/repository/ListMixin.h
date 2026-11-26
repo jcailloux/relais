@@ -210,7 +210,10 @@ class ListMixin : public Base {
                     .size_fn = +[]() -> size_t {
                         return listCache().size();
                     },
-                    .name = name.c_str()
+                    .name = name.c_str(),
+                    .release_fn = +[]() -> bool {
+                        return listCache().tier().map().releaseRetired();
+                    }
                 });
             }
             // At exit, before the list cache goes: the sweep in progress ends

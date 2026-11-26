@@ -599,7 +599,10 @@ private:
                     .size_fn = +[]() -> size_t {
                         return size();
                     },
-                    .name = static_cast<const char*>(Name)
+                    .name = static_cast<const char*>(Name),
+                    .release_fn = +[]() -> bool {
+                        return tier().map().releaseRetired();
+                    }
                 });
                 // Release: publish only after the Tier is fully enrolled.
                 state_ptr_.store(&instance, std::memory_order_release);

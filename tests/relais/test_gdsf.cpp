@@ -1480,23 +1480,46 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
         // drop sweeps).
         constexpr int64_t kHot = -1;  // no row has it
         const auto hot = makeTestItem("budget_hot", 0, "", true, kHot);
+        auto writeCycle = [&] {
+            {
+                TestInternals::HoldSweepExclusion hold;
+                for (size_t i = 0; i < TestInternals::sweepCycleTicks(); ++i)
+                    TestInternals::putInCache<GDSFItemRepo>(kHot, hot);
+            }
+            awaitSweeps();
+        };
+        // What the sweeps evicted and what the writes replaced, freed after
+        // each cycle: a retire list holds a cycle's retires at most.
+        auto freeRetired = [] {
+            TestInternals::freeRetired(TestInternals::entityMapOf<GDSFItemRepo>());
+        };
         auto writeCycles = [&](int cycles) {
             for (int cycle = 0; cycle < cycles; ++cycle) {
-                {
-                    TestInternals::HoldSweepExclusion hold;
-                    for (size_t i = 0; i < TestInternals::sweepCycleTicks(); ++i)
-                        TestInternals::putInCache<GDSFItemRepo>(kHot, hot);
-                }
-                awaitSweeps();
+                writeCycle();
+                freeRetired();
             }
-            // What the sweeps evicted and what the writes replaced, freed.
-            TestInternals::freeRetired(TestInternals::entityMapOf<GDSFItemRepo>());
         };
 
         // Under the budget, the load evicts nothing. The retire lists it fills
-        // keep their arrays, which the ledger counts: measured once they hold
-        // what this load retires.
-        writeCycles(1);
+        // keep their arrays, which the ledger counts: measured once both of
+        // this thread's lists held a cycle of what it retires. A list holds
+        // the retires between two moves of the epoch: the advancer paused,
+        // one move between two cycles sets the first cycle's list aside (two
+        // would free both, and the second cycle would refill the first list;
+        // freeing the lists advances the epoch too).
+        {
+            TestInternals::PauseAdvancer still;
+            writeCycle();
+            // One move: a reader of another thread may hold it back a moment.
+            bool moved = false;
+            for (int i = 0; i < 1000 && !moved; ++i) {
+                moved = epoch::internal::get_epoch().update_epoch();
+                if (!moved) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            REQUIRE(moved);
+            writeCycle();
+        }
+        freeRetired();
         REQUIRE(GDSFItemRepo::size() == kEntries + 1);
         const int64_t loaded = cached();
 
@@ -1517,8 +1540,11 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
             REQUIRE(policy.isOverBudget());
 
             // The cache empties, behind the sweeps' back.
-            TestInternals::resetEntityCacheState<GDSFItemRepo>();
-            TestInternals::clearEntityCachePools<GDSFItemRepo>();
+            {
+                TestInternals::HoldSweepExclusion hold;
+                TestInternals::resetEntityCacheState<GDSFItemRepo>();
+                TestInternals::clearEntityCachePools<GDSFItemRepo>();
+            }
             REQUIRE(cached() < base + (held - base) / 2);
             REQUIRE(policy.isOverBudget());
         }
@@ -1843,6 +1869,56 @@ TEST_CASE("GDSF - the maintenance thread decides every 100 ms, every 10 ms near 
     CHECK(fast >= 3);
 
     resetAllTestRepos();
+}
+
+namespace {
+
+/// A registry entry whose sweep, on the maintenance thread, counts bytes in
+/// the ledger and looks at the epoch between two morsels, as a long scan
+/// does. Inert until armed; disarms itself as it sweeps.
+struct LongSweepProbe {
+    static constexpr int64_t kBytes = int64_t{1} << 20;
+    static inline std::atomic<bool> armed{false};
+    static inline std::atomic<int64_t> read_before{-1};
+    static inline std::atomic<int64_t> read_after{-1};
+
+    static size_t sweep(long) {
+        using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+        if (!armed.exchange(false)) return 0;
+        GDSFPolicy::instance().refreshCacheBytes();
+        read_before.store(static_cast<int64_t>(TestInternals::budgetCacheBytes()));
+        L1Ledger::add(kBytes);
+        // Past the interval of the reads.
+        std::this_thread::sleep_for(2 * GDSFPolicy::kRepublishInterval);
+        GDSFPolicy::betweenMorsels();
+        read_after.store(static_cast<int64_t>(TestInternals::budgetCacheBytes()));
+        L1Ledger::add(-kBytes);
+        return 0;
+    }
+    static size_t size() { return 0; }
+};
+
+}  // namespace
+
+TEST_CASE("GDSF - a long sweep reads the cached bytes again as it goes",
+          "[gdsf][budget][controller]")
+{
+    static std::once_flag enrolled;
+    std::call_once(enrolled, [] {
+        GDSFPolicy::instance().enroll({&LongSweepProbe::sweep, &LongSweepProbe::size,
+                                       "test:long-sweep"});
+    });
+    auto& policy = GDSFPolicy::instance();
+
+    LongSweepProbe::armed.store(true);
+    policy.requestPass(&LongSweepProbe::sweep);
+    policy.awaitSweeps();
+
+    REQUIRE(LongSweepProbe::read_before.load() >= 0);
+    // Counted during the pass, read before it ends: what the admissions
+    // compare to the budget follows a long sweep.
+    CHECK(LongSweepProbe::read_after.load() - LongSweepProbe::read_before.load()
+          == LongSweepProbe::kBytes);
 }
 
 
