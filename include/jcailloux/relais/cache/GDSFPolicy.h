@@ -366,6 +366,37 @@ private:
     double rate_ = 0.0;
 };
 
+/// The epoch's advances (see GDSFPolicy::advanceEpochLocked): one per
+/// kAdvanceRetires blocks the process retires, at most one per
+/// kAdvanceInterval.
+inline constexpr uint64_t kAdvanceRetires = epoch::internal::epoch_s::advancer_period;
+inline constexpr std::chrono::milliseconds kAdvanceInterval{1};
+
+/// While blocks were retired within kRetiresQuiet, the maintenance thread
+/// looks at the epoch every kActiveEpochWait at least (see epochWait).
+inline constexpr std::chrono::milliseconds kRetiresQuiet{100};
+inline constexpr std::chrono::milliseconds kActiveEpochWait{10};
+
+/// How long the maintenance thread waits before it looks at the epoch again:
+/// the time the next kAdvanceRetires retires take at `rate` per second,
+/// `pending` of them counted already, and kAdvanceInterval at least. While
+/// blocks were retired within kRetiresQuiet (`since_retired`), no longer than
+/// kActiveEpochWait, whatever the rate: a thread that stalls a moment (one
+/// the scheduler preempts) reads as no rate at all, and the advances would
+/// wait for the next decision meanwhile while it retires again. At rest, the
+/// decisions' longest wait, 100 ms.
+[[nodiscard]] inline std::chrono::nanoseconds epochWait(double rate, uint64_t pending,
+                                                        std::chrono::nanoseconds since_retired) noexcept {
+    using namespace std::chrono;
+    if (since_retired >= kRetiresQuiet) return milliseconds{100};
+    nanoseconds wait = kActiveEpochWait;
+    if (rate > 0.0) {
+        const double left = static_cast<double>(kAdvanceRetires - std::min(pending, kAdvanceRetires));
+        wait = std::min<nanoseconds>(wait, duration_cast<nanoseconds>(duration<double>(left / rate)));
+    }
+    return std::max<nanoseconds>(wait, kAdvanceInterval);
+}
+
 }  // namespace detail
 
 // =========================================================================
@@ -427,11 +458,11 @@ public:
     static constexpr uint64_t kStallFraction = 64;
 
     /// The epoch's advances (see advanceEpochLocked): one per kAdvanceRetires
-    /// blocks the process retires, and one before a decision once any was
-    /// retired; at most one per kAdvanceInterval, none at rest. Each is a
-    /// full scan of the threads, with one membarrier (Linux).
-    static constexpr uint64_t kAdvanceRetires = epoch::internal::epoch_s::advancer_period;
-    static constexpr std::chrono::milliseconds kAdvanceInterval{1};
+    /// blocks the process retires, and before a decision until two followed
+    /// the last block retired; at most one per kAdvanceInterval, none at rest.
+    /// Each is a full scan of the threads, with one membarrier (Linux).
+    static constexpr uint64_t kAdvanceRetires = detail::kAdvanceRetires;
+    static constexpr std::chrono::milliseconds kAdvanceInterval = detail::kAdvanceInterval;
 
     /// While a sweep runs, the bytes the budget compares are read again about
     /// this often (see betweenMorsels): the admissions do not wait for the
@@ -916,7 +947,7 @@ private:
                 decide_at = now + wait;
             }
             std::unique_lock lock(passes_mu_);
-            if (wake_.wait_until(lock, stop, std::min(decide_at, now + epochWait()),
+            if (wake_.wait_until(lock, stop, std::min(decide_at, now + epochWait(now)),
                                  [this] { return wake_asked_ || !pass_queue_.empty(); })) {
                 decide_at = now;  // at once
             }
@@ -940,8 +971,10 @@ private:
         auto& ep = epoch::internal::get_epoch();
         // Read before the advance: what it counts was retired before.
         const uint64_t retired = ep.retires();
-        // The rate of retires, over kAdvanceInterval at least.
+        // The rate of retires, over kAdvanceInterval at least, and the last
+        // read that saw some.
         if (now - retires_read_at_ >= kAdvanceInterval) {
+            if (retired != retires_read_) retired_at_ = now;
             const double seconds = std::chrono::duration<double>(now - retires_read_at_).count();
             retire_rate_ = retires_read_at_ == std::chrono::steady_clock::time_point{} ? 0.0
                          : static_cast<double>(retired - retires_read_) / seconds;
@@ -977,18 +1010,12 @@ private:
         }
     }
 
-    /// The time until the next advance is due, at the rate of retires read
-    /// last (see advanceEpochLocked): between kAdvanceInterval and 100 ms, the
-    /// decisions' longest wait, which it is when nothing is retired.
-    std::chrono::nanoseconds epochWait() const noexcept {
-        using namespace std::chrono;
-        constexpr nanoseconds kLongest = milliseconds{100};
-        if (retire_rate_ <= 0.0) return kLongest;
+    /// The time until the maintenance thread looks at the epoch again (see
+    /// detail::epochWait), from what the last read of the retires found.
+    std::chrono::nanoseconds epochWait(std::chrono::steady_clock::time_point now) const noexcept {
         const uint64_t pending = retires_read_ > retires_at_attempt_
             ? retires_read_ - retires_at_attempt_ : 0;
-        const double left = static_cast<double>(kAdvanceRetires - std::min(pending, kAdvanceRetires));
-        const auto wait = duration_cast<nanoseconds>(duration<double>(left / retire_rate_));
-        return std::clamp<nanoseconds>(wait, kAdvanceInterval, kLongest);
+        return detail::epochWait(retire_rate_, pending, now - retired_at_);
     }
 
     /// Each repo's release_fn (see RepoRegistryEntry), on the calling thread.
@@ -1307,6 +1334,7 @@ private:
     std::chrono::steady_clock::time_point advanced_at_{};
     uint64_t retires_read_ = 0;
     std::chrono::steady_clock::time_point retires_read_at_{};
+    std::chrono::steady_clock::time_point retired_at_{};  // the last read that saw retires
     double retire_rate_ = 0.0;
     bool own_retired_ = false;
     // Since when a reader holds the epoch back, in nanoseconds of

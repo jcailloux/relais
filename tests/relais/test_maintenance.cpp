@@ -20,7 +20,8 @@
  *  12. A request made during the pass asks for another
  *  13. A pass that throws is dropped, the next sweeps are served
  *  14. A reset drops the passes not served yet
- *  15. The decisions' arithmetic: the wait, the target under pressure, the inflow
+ *  15. The decisions' arithmetic: the wait, the target under pressure, the inflow,
+ *      the epoch's wait
  *
  * The epoch, which the maintenance thread advances for every thread (a
  * retire, on a request's path, only pushes and frees):
@@ -32,6 +33,7 @@
  *  20. An advancer that runs late: a thread steps on its own
  *  21. The epoch advances while the maintenance thread scans a long chunk
  *  22. What the maintenance thread's sweeps retire is freed with no other sweep
+ *  23. A thread that stalls a moment does not hold the advances back
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -646,6 +648,25 @@ TEST_CASE("Maintenance - the decisions' arithmetic",
         CHECK(detail::decisionWait(0, kBudget, 4096 * kMiB) == 1ms);   // 0.24 ms: the floor
     }
 
+    SECTION("[epoch] the epoch looked at within 10 ms while blocks are retired, 100 ms at rest") {
+        auto near = [](std::chrono::nanoseconds a, std::chrono::nanoseconds b) {
+            return a - b < 1us && b - a < 1us;
+        };
+        // At rest: nothing retired for 100 ms, whatever the rate read before.
+        CHECK(detail::epochWait(0.0, 0, 100ms) == 100ms);
+        CHECK(detail::epochWait(1e6, 0, 1s) == 100ms);
+        // Retired a moment ago, no rate since (a thread that stalled): 10 ms.
+        CHECK(detail::epochWait(0.0, 0, 0ms) == 10ms);
+        CHECK(detail::epochWait(0.0, 0, 20ms) == 10ms);
+        // The time the rest of the count takes: 4096 retires at 1 M/s.
+        CHECK(near(detail::epochWait(1e6, 0, 0ms), 4096us));
+        CHECK(near(detail::epochWait(1e6, 2048, 0ms), 2048us));
+        // No longer than 10 ms at a low rate, no sooner than 1 ms at a high one.
+        CHECK(detail::epochWait(1e5, 0, 0ms) == 10ms);
+        CHECK(detail::epochWait(1e9, 0, 0ms) == 1ms);
+        CHECK(detail::epochWait(1e6, 10'000, 0ms) == 1ms);  // more than the count pending
+    }
+
     SECTION("[controller] under pressure, the overshoot and what comes in during a sweep") {
         CHECK(detail::evictionTarget(1000, 1000, 1e6, 0.01) == 0);  // at the budget
         CHECK(detail::evictionTarget(1500, 0, 1e6, 0.01) == 0);     // no budget
@@ -986,4 +1007,44 @@ TEST_CASE("Maintenance - what the maintenance thread's sweeps retire is freed wi
     }
     CHECK(Freed::count.load() == freed + kRetired);
     CHECK(Probe::taken().size() == 1);
+}
+
+// #############################################################################
+//
+//  23. A thread that stalls a moment does not hold the advances back
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - a thread that stalls a moment does not hold the advances back once it retires again",
+          "[maintenance][epoch]")
+{
+    Probe probe;
+    epoch::memory_pool<Freed> pool;
+    constexpr long kRetires = static_cast<long>(GDSFPolicy::kAdvanceRetires);
+
+    // Retires at a steady pace: the maintenance thread follows them.
+    const auto steady_end = std::chrono::steady_clock::now() + 100ms;
+    while (std::chrono::steady_clock::now() < steady_end) {
+        retire(pool, kRetires / 8);
+        std::this_thread::sleep_for(1ms);
+    }
+    // A stall, as when the scheduler preempts the thread: nothing retired for
+    // 20 ms. Then a decision: the next one is 100 ms away, and the rate of
+    // retires the maintenance thread read last is none.
+    std::this_thread::sleep_for(20ms);
+    GDSFPolicy::instance().decideNow();
+    TestInternals::awaitDecision();
+    const long from = epochNow();
+
+    // The thread retires a count again: the epoch advances within the wait
+    // kept while retires are recent, not at the next decision.
+    const auto t0 = std::chrono::steady_clock::now();
+    retire(pool, kRetires);
+    while (epochNow() == from && std::chrono::steady_clock::now() - t0 < 500ms) {
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    INFO(std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms to the next advance");
+    CHECK(epochNow() > from);
+    CHECK(took < 60ms);
 }
