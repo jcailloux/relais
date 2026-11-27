@@ -10,7 +10,8 @@
 //     into a pool without seeing the epoch move (upstream steps every 10
 //     retires); each worker counts its retires, which the advancer reads;
 //     an advancer that rests, nothing retired for a while, is woken by the
-//     next retire (see rest);
+//     next retire (see rest); a worker reads the epoch it frees on with
+//     acquire (see rotate), the advance made by another thread;
 //   - a scan of the announcements issues its membarrier once per epoch (see
 //     barrier_once): a step that a worker of the first group holds back, or
 //     a full update that a reader holds back, checks them again without
@@ -614,8 +615,11 @@ private:
   // it, so every reader that may still see it announced pid.epoch or before:
   // once the epoch moved twice, none is left, and both lists are ready.
   // `at_once`: frees them instead, for a caller that frees all it can.
+  // Acquire: the advance read here was made after its thread saw the readers
+  // of these blocks leave (their release), however few steps this thread
+  // took itself; the frees come after those readers' reads.
   void rotate(old_current& pid, bool at_once = false) {
-    long current = get_epoch().get_current();
+    long current = get_epoch().current_epoch.load(std::memory_order_acquire);
     if (pid.epoch >= current) return;
     release_transit(pid.old_transit);
     if (at_once) clear_list(pid.old);
