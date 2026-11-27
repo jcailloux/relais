@@ -1503,22 +1503,22 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
         // Under the budget, the load evicts nothing. The retire lists it fills
         // keep their arrays, which the ledger counts: measured once both of
         // this thread's lists held a cycle of what it retires. A list holds
-        // the retires between two moves of the epoch: the advancer paused,
-        // one move between two cycles sets the first cycle's list aside (two
-        // would free both, and the second cycle would refill the first list;
-        // freeing the lists advances the epoch too).
-        {
-            TestInternals::PauseAdvancer still;
-            writeCycle();
-            // One move: a reader of another thread may hold it back a moment.
-            bool moved = false;
-            for (int i = 0; i < 1000 && !moved; ++i) {
-                moved = epoch::internal::get_epoch().update_epoch();
-                if (!moved) std::this_thread::sleep_for(std::chrono::milliseconds{1});
-            }
-            REQUIRE(moved);
-            writeCycle();
+        // the retires between two moves of the epoch. The advancer paused for
+        // the whole section, the epoch moves here only: an advance in the
+        // middle of a cycle would hand the third list an array, and grow it,
+        // after the measure. One move between two cycles sets the first
+        // cycle's list aside (two would free both, and the second cycle would
+        // refill the first list); freeing the lists advances the epoch too.
+        TestInternals::PauseAdvancer still;
+        writeCycle();
+        // One move: a reader of another thread may hold it back a moment.
+        bool moved = false;
+        for (int i = 0; i < 1000 && !moved; ++i) {
+            moved = epoch::internal::get_epoch().update_epoch();
+            if (!moved) std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
+        REQUIRE(moved);
+        writeCycle();
         freeRetired();
         REQUIRE(GDSFItemRepo::size() == kEntries + 1);
         const int64_t loaded = cached();

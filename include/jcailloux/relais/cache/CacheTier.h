@@ -20,6 +20,7 @@
 
 #include "jcailloux/relais/cache/ChunkMap.h"
 #include "jcailloux/relais/cache/CacheMetadata.h"
+#include "jcailloux/relais/cache/EpochAdvancer.h"
 #include "jcailloux/relais/cache/GDSFPolicy.h"
 #include "jcailloux/relais/cache/TaggedEntry.h"
 #include "jcailloux/relais/runtime/CachedClock.h"
@@ -113,6 +114,8 @@ public:
 
     CacheTier() {
         runtime::detail::RuntimeThread::ensureStarted();
+        // relais-clock advances the epoch for every thread from now on.
+        detail::EpochAdvancer::ensureStarted();
         // The first L1 built tells whether the build and the budget go
         // together: GDSF holds the L1 at the budget.
         GDSFPolicy::instance().warnOfUnpairedBudget();
@@ -496,8 +499,8 @@ public:
 
             // Post-sweep: apply ghost decays + insertions. The buckets they
             // rewrite are retired in transit, as the evictions are. What the
-            // sweep retires is freed by the epoch's advances (see
-            // GDSFPolicy::advanceEpochLocked).
+            // sweep retires is freed by the maintenance thread, a slice at a
+            // time (see GDSFPolicy::releaseOwnRetiredLocked).
             if constexpr (kHasGDSF) {
                 auto in_transit = map_.retiresInTransit();
                 size_t done = 0;

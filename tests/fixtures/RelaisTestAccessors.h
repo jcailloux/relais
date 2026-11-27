@@ -546,18 +546,18 @@ struct TestInternals {
         PauseController& operator=(const PauseController&) = delete;
     };
 
-    /// For its scope, the maintenance thread stays the epoch's advancer and
-    /// does not advance it, as an advancer that runs late: the threads that
-    /// retire take no step until they waited long enough. Waits for the
-    /// advance in progress.
+    /// For its scope, relais-clock stays the epoch's advancer and does not
+    /// advance it, as an advancer that runs late: the threads that retire
+    /// take no step until they waited long enough. Waits for the advance in
+    /// progress (the task runs under the thread's lock).
     struct PauseAdvancer {
         PauseAdvancer() {
-            using Policy = jcailloux::relais::cache::GDSFPolicy;
-            Policy::advancer_paused_for_testing_.store(true, std::memory_order_relaxed);
-            (void)Policy::instance().lockForPass();
+            jcailloux::relais::cache::detail::EpochAdvancer::paused_for_testing_.store(
+                true, std::memory_order_relaxed);
+            std::lock_guard in_progress(jcailloux::relais::runtime::detail::RuntimeThread::mu_);
         }
         ~PauseAdvancer() {
-            jcailloux::relais::cache::GDSFPolicy::advancer_paused_for_testing_.store(
+            jcailloux::relais::cache::detail::EpochAdvancer::paused_for_testing_.store(
                 false, std::memory_order_relaxed);
         }
         PauseAdvancer(const PauseAdvancer&) = delete;

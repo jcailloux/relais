@@ -600,8 +600,8 @@ private:
                         return size();
                     },
                     .name = static_cast<const char*>(Name),
-                    .release_fn = +[]() -> bool {
-                        return tier().map().releaseRetired();
+                    .release_fn = +[](size_t n) -> epoch::retired_left {
+                        return tier().map().releaseRetired(n);
                     }
                 });
                 // Release: publish only after the Tier is fully enrolled.

@@ -20,20 +20,26 @@
  *  12. A request made during the pass asks for another
  *  13. A pass that throws is dropped, the next sweeps are served
  *  14. A reset drops the passes not served yet
- *  15. The decisions' arithmetic: the wait, the target under pressure, the inflow,
- *      the epoch's wait
+ *  15. The decisions' arithmetic: the wait, the target under pressure, the inflow
  *
- * The epoch, which the maintenance thread advances for every thread (a
- * retire, on a request's path, only pushes and frees):
+ * The epoch, which relais-clock advances for every thread (a retire, on a
+ * request's path, only pushes and frees):
  *  16. A block is freed at its thread's next retire, two advances after it
  *  17. A reader keeps what was retired after it until it leaves; the time it
- *      holds the epoch is published
+ *      holds the epoch is published, and the advances it holds back issue
+ *      one membarrier
  *  18. At rest, the epoch does not advance
- *  19. An advance per so many retires, at most one per millisecond
+ *  19. At most one advance per millisecond, while blocks wait for one
  *  20. An advancer that runs late: a thread steps on its own
  *  21. The epoch advances while the maintenance thread scans a long chunk
  *  22. What the maintenance thread's sweeps retire is freed with no other sweep
- *  23. A thread that stalls a moment does not hold the advances back
+ *  23. At rest, relais-clock waits for the next retire, which wakes it; a wake
+ *      it misses is caught at the end of its rest
+ *  24. While a sweep runs, the epoch advances and what a thread retires is
+ *      freed
+ *  25. The maintenance thread frees what its sweeps retired a slice at a
+ *      time: a pass waits no longer for the exclusion
+ *  26. A long sweep frees what it retired as it goes
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -64,13 +70,22 @@
 namespace {
 
 using jcailloux::relais::cache::GDSFPolicy;
+using Advancer = jcailloux::relais::cache::detail::EpochAdvancer;
 using relais_test::TestInternals;
 using namespace std::chrono_literals;
 
 /// Counts its destructions: a pool destroys a block as it frees it.
 struct Freed {
     static inline std::atomic<long> count{0};
-    ~Freed() { count.fetch_add(1, std::memory_order_relaxed); }
+    // How long each destruction takes, to make a release last (0: at once).
+    static inline std::atomic<long> destroy_ns{0};
+    ~Freed() {
+        if (const long ns = destroy_ns.load(std::memory_order_relaxed)) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds{ns};
+            while (std::chrono::steady_clock::now() < until) {}
+        }
+        count.fetch_add(1, std::memory_order_relaxed);
+    }
 };
 
 /// A registry entry that records each sweep it takes part in. Enrolled once;
@@ -101,9 +116,9 @@ struct Probe {
         return *p;
     }
 
-    /// The registry entry's release_fn: frees what the calling thread
-    /// retired into pool() and no reader can still see.
-    static bool release() { return pool().release_retired(); }
+    /// The registry entry's release_fn: frees up to n blocks of what the
+    /// calling thread retired into pool() and no reader can still see.
+    static epoch::retired_left release(size_t n) { return pool().release_retired(n); }
 
     static size_t sweep(long chunk) {
         if (!armed.load(std::memory_order_acquire)) return 0;
@@ -137,10 +152,15 @@ struct Probe {
     static size_t size() { return 0; }
 
     Probe() {
-        // Enrolled once, as a tier is: the maintenance thread stops at exit,
-        // before the epoch it advances goes (statics end in reverse order).
+        // Enrolled once, as a tier is, the epoch's advances started first as
+        // a tier starts them: the maintenance thread stops at exit, then
+        // relais-clock's advances, before the epoch goes (statics end in
+        // reverse order).
         static struct Enrolled {
-            Enrolled() { GDSFPolicy::instance().enroll({&sweep, &size, "test:probe", &release}); }
+            Enrolled() {
+                Advancer::ensureStarted();
+                GDSFPolicy::instance().enroll({&sweep, &size, "test:probe", &release});
+            }
             ~Enrolled() { GDSFPolicy::instance().stopMaintenance(); }
         } enrolled;
         // No request pending, cursor and tick counter at 0.
@@ -194,16 +214,39 @@ size_t chunkCount() {
 
 long epochNow() { return epoch::internal::get_epoch().get_current(); }
 
-/// Asks the maintenance thread to decide, every 2 ms, until the epoch
-/// reaches `target`: true once it does, within 2 s.
+/// True once the epoch reaches `target`, within 2 s.
 bool awaitEpoch(long target) {
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (epochNow() < target) {
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        GDSFPolicy::instance().decideNow();
-        std::this_thread::sleep_for(2ms);
+        std::this_thread::sleep_for(1ms);
     }
     return true;
+}
+
+/// True once the epoch stood still for 20 ms, within 2 s: what was retired
+/// before had its two advances.
+bool awaitQuietEpoch() {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    long last = epochNow();
+    auto since = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - since < 20ms) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(1ms);
+        if (const long now = epochNow(); now != last) {
+            last = now;
+            since = std::chrono::steady_clock::now();
+        }
+    }
+    return true;
+}
+
+/// True once a block retired after `before` (the epoch read before its
+/// retire) can be freed: the epoch moved twice past `before`, and stands
+/// still. The block was counted in `before` or a later epoch, which the test
+/// does not know: relais-clock advances until it is free, and stops.
+bool awaitFreeable(long before) {
+    return awaitEpoch(before + 2) && awaitQuietEpoch();
 }
 
 /// Retires `n` blocks into `pool` on the calling thread.
@@ -648,27 +691,6 @@ TEST_CASE("Maintenance - the decisions' arithmetic",
         CHECK(detail::decisionWait(0, kBudget, 4096 * kMiB) == 1ms);   // 0.24 ms: the floor
     }
 
-    SECTION("[epoch] the epoch looked at within 10 ms while blocks are retired, 100 ms at rest") {
-        auto near = [](std::chrono::nanoseconds a, std::chrono::nanoseconds b) {
-            return a - b < 1us && b - a < 1us;
-        };
-        // At rest: nothing retired for 100 ms, whatever the rate read before.
-        CHECK(detail::epochWait(0.0, 0, 100ms) == 100ms);
-        CHECK(detail::epochWait(1e6, 0, 1s) == 100ms);
-        // Retired a moment ago, no rate since (a thread that stalled): 10 ms.
-        CHECK(detail::epochWait(0.0, 0, 0ms) == 10ms);
-        CHECK(detail::epochWait(0.0, 0, 20ms) == 10ms);
-        // The time the rest of the count takes: here the whole count in 4 ms.
-        constexpr uint64_t kCount = detail::kAdvanceRetires;
-        constexpr double kRate = static_cast<double>(kCount) * 250.0;
-        CHECK(near(detail::epochWait(kRate, 0, 0ms), 4ms));
-        CHECK(near(detail::epochWait(kRate, kCount / 2, 0ms), 2ms));
-        // No longer than 10 ms at a low rate, no sooner than 1 ms at a high one.
-        CHECK(detail::epochWait(kRate / 10, 0, 0ms) == 10ms);
-        CHECK(detail::epochWait(kRate * 10, 0, 0ms) == 1ms);
-        CHECK(detail::epochWait(kRate, 2 * kCount, 0ms) == 1ms);  // more than the count pending
-    }
-
     SECTION("[controller] under pressure, the overshoot and what comes in during a sweep") {
         CHECK(detail::evictionTarget(1000, 1000, 1e6, 0.01) == 0);  // at the budget
         CHECK(detail::evictionTarget(1500, 0, 1e6, 0.01) == 0);     // no budget
@@ -711,11 +733,11 @@ TEST_CASE("Maintenance - a retired block is freed at its thread's next retire, t
     epoch::memory_pool<Freed> pool;
     const long freed = Freed::count.load();
 
+    // relais-clock advances the epoch twice after a retire, with nothing
+    // retired since.
+    const long before = epochNow();
     retire(pool, 1);
-    const long retired_at = epochNow();
-    // The maintenance thread advances the epoch twice after a retire, with
-    // nothing retired since.
-    REQUIRE(awaitEpoch(retired_at + 2));
+    REQUIRE(awaitFreeable(before));
     retire(pool, 1);
     CHECK(Freed::count.load() == freed + 1);
 }
@@ -723,7 +745,8 @@ TEST_CASE("Maintenance - a retired block is freed at its thread's next retire, t
 // #############################################################################
 //
 //  17. A reader keeps what was retired after it until it leaves; the time it
-//      holds the epoch is published
+//      holds the epoch is published, and the advances it holds back issue
+//      one membarrier
 //
 // #############################################################################
 
@@ -731,10 +754,11 @@ TEST_CASE("Maintenance - a reader keeps what was retired after it until it leave
           "[maintenance][epoch]")
 {
     Probe probe;
-    auto& policy = GDSFPolicy::instance();
+    auto& ep = epoch::internal::get_epoch();
     epoch::memory_pool<Freed> pool;
     const long freed = Freed::count.load();
 
+    const long before = epochNow();
     long retired_at = 0;
     {
         auto reader = epoch::EpochGuard::acquire();
@@ -743,22 +767,25 @@ TEST_CASE("Maintenance - a reader keeps what was retired after it until it leave
         // The epoch moves once at most past the reader's: an advance fails,
         // and the time since is published.
         const auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (policy.epochHeldFor() == 0ns && std::chrono::steady_clock::now() < deadline) {
-            policy.decideNow();
-            std::this_thread::sleep_for(2ms);
+        while (Advancer::epochHeldFor() == 0ns && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
         }
-        REQUIRE(policy.epochHeldFor() > 0ns);
+        REQUIRE(Advancer::epochHeldFor() > 0ns);
+        const unsigned long barriers = ep.barriers.load();
         std::this_thread::sleep_for(10ms);
-        CHECK(policy.epochHeldFor() >= 10ms);
+        CHECK(Advancer::epochHeldFor() >= 10ms);
+        // Tried again every millisecond meanwhile, with no other membarrier:
+        // the one issued in this epoch made visible what it had to.
+        CHECK(ep.barriers.load() == barriers);
         CHECK(epochNow() <= retired_at + 1);
         retire(pool, 1);
         CHECK(Freed::count.load() == freed);
     }
 
-    REQUIRE(awaitEpoch(retired_at + 2));
+    REQUIRE(awaitFreeable(before));
     retire(pool, 1);
     CHECK(Freed::count.load() >= freed + 1);
-    CHECK(policy.epochHeldFor() == 0ns);
+    CHECK(Advancer::epochHeldFor() == 0ns);
 }
 
 // #############################################################################
@@ -771,103 +798,54 @@ TEST_CASE("Maintenance - at rest, the epoch does not advance",
           "[maintenance][epoch]")
 {
     Probe probe;
-    // A decision asked for, past the bound of one advance per interval: each
-    // could advance the epoch.
-    auto decide = [] {
-        std::this_thread::sleep_for(2 * GDSFPolicy::kAdvanceInterval);
+    // What earlier tests retired gets its two advances first.
+    REQUIRE(awaitQuietEpoch());
+    const long last = epochNow();
+
+    // Then neither time nor the maintenance thread's decisions move it.
+    std::this_thread::sleep_for(20ms);
+    for (int i = 0; i < 20; ++i) {
         GDSFPolicy::instance().decideNow();
         TestInternals::awaitDecision();
-    };
-    // What earlier tests retired gets its two advances first; then decisions
-    // in a row leave the epoch where it is.
-    long last = epochNow();
-    int quiet = 0;
-    for (int i = 0; i < 100 && quiet < 5; ++i) {
-        decide();
-        const long now = epochNow();
-        quiet = now == last ? quiet + 1 : 0;
-        last = now;
     }
-    REQUIRE(quiet == 5);
-
-    for (int i = 0; i < 20; ++i) decide();
     CHECK(epochNow() == last);
 }
 
 // #############################################################################
 //
-//  19. An advance per so many retires, at most one per millisecond
+//  19. At most one advance per millisecond, while blocks wait for one
 //
 // #############################################################################
 
-TEST_CASE("Maintenance - the epoch advances once per so many retires, at most once per millisecond",
+TEST_CASE("Maintenance - the epoch advances at most once per millisecond, while blocks wait for one",
           "[maintenance][epoch]")
 {
     Probe probe;
-    constexpr long kRetires = static_cast<long>(GDSFPolicy::kAdvanceRetires);
-
-    SECTION("[epoch] an advance per kAdvanceRetires retires") {
+    // Thousands of blocks each millisecond, from another thread: an advance
+    // is wanted all the time.
+    std::atomic<bool> stop{false};
+    std::thread retirer([&stop] {
         epoch::memory_pool<Freed> pool;
-        // An eighth of the count each millisecond: an advance due every 8 ms
-        // or so, well under the bound. The maintenance thread reads the rate
-        // of retires as it wakes, at its next decision after a rest (100 ms
-        // at most): the count starts once it follows them.
-        constexpr int kCounts = 8;
-        auto pace = [&pool](std::chrono::milliseconds span) {
-            const auto end = std::chrono::steady_clock::now() + span;
-            while (std::chrono::steady_clock::now() < end) {
-                retire(pool, kRetires / 8);
-                std::this_thread::sleep_for(1ms);
-            }
-        };
-        pace(250ms);
-        const long before = epochNow();
-        for (int i = 0; i < 8 * kCounts; ++i) {
-            retire(pool, kRetires / 8);
-            std::this_thread::sleep_for(1ms);
+        auto next = std::chrono::steady_clock::now();
+        while (!stop.load()) {
+            retire(pool, 2048);
+            next += 1ms;
+            std::this_thread::sleep_until(next);
         }
-        const long advances = epochNow() - before;
-        INFO(advances << " advances for " << kCounts << " counts of retires");
-        CHECK(advances >= kCounts / 2);
-        CHECK(advances <= 2 * kCounts + 2);
-    }
+    });
+    std::this_thread::sleep_for(10ms);
+    const long from = epochNow();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(100ms);
+    const long advances = epochNow() - from;
+    const long elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    stop.store(true);
+    retirer.join();
 
-    SECTION("[epoch] at most one per kAdvanceInterval, while the maintenance thread sweeps too") {
-        // Twice the count each millisecond, from another thread: an advance
-        // due twice per millisecond.
-        std::atomic<bool> stop{false};
-        std::thread retirer([&stop] {
-            epoch::memory_pool<Freed> pool;
-            auto next = std::chrono::steady_clock::now();
-            while (!stop.load()) {
-                retire(pool, 2 * kRetires);
-                next += 1ms;
-                std::this_thread::sleep_until(next);
-            }
-        });
-        // A sweep that looks at the epoch as often as it can, for 100 ms.
-        std::atomic<long> advances{-1};
-        std::atomic<long> elapsed_ms{0};
-        std::function<void()> sweep = [&advances, &elapsed_ms] {
-            const long from = epochNow();
-            const auto t0 = std::chrono::steady_clock::now();
-            while (std::chrono::steady_clock::now() - t0 < 100ms) {
-                GDSFPolicy::betweenMorsels();
-            }
-            advances.store(epochNow() - from);
-            elapsed_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count());
-        };
-        Probe::during.store(&sweep);
-        tick(ticksPerSweep());
-        GDSFPolicy::instance().awaitSweeps();
-        stop.store(true);
-        retirer.join();
-
-        INFO(advances.load() << " advances in " << elapsed_ms.load() << " ms");
-        CHECK(advances.load() >= 5);  // as it swept
-        CHECK(advances.load() <= elapsed_ms.load() + 1);
-    }
+    INFO(advances << " advances in " << elapsed_ms << " ms");
+    CHECK(advances <= elapsed_ms + 1);
+    CHECK(advances >= elapsed_ms / 10);  // at the interval's pace, loosely
 }
 
 // #############################################################################
@@ -929,7 +907,6 @@ TEST_CASE("Maintenance - the epoch advances while the maintenance thread scans a
     // Never freed: the map's table is not (see ~ChunkMap).
     static Map& map = *new Map();
     Probe probe;
-    constexpr long kRetires = static_cast<long>(GDSFPolicy::kAdvanceRetires);
 
     // Eight morsels at least, scanned in about 400 ms.
     int64_t keys = 0;
@@ -953,9 +930,8 @@ TEST_CASE("Maintenance - the epoch advances while the maintenance thread scans a
         });
     };
 
-    // While the scan runs, two counts of retires, each after the epoch
-    // moved for the one before: no thread steps on its own (fewer than
-    // fallback_retires), the maintenance thread advances between morsels.
+    // While the scan runs, a block retired, then another once the epoch
+    // moved: relais-clock advances meanwhile, if no guard holds it back.
     std::thread retirer([&] {
         epoch::memory_pool<Freed> pool;
         const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -964,7 +940,7 @@ TEST_CASE("Maintenance - the epoch advances while the maintenance thread scans a
         }
         const long from = started.load();
         for (long target = from + 1; target <= from + 2; ++target) {
-            retire(pool, kRetires);
+            retire(pool, 1);
             while (epochNow() < target && std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(1ms);
             }
@@ -1001,52 +977,181 @@ TEST_CASE("Maintenance - what the maintenance thread's sweeps retire is freed wi
     Probe::retires_per_sweep.store(0);
     REQUIRE(Probe::taken().size() == 1);
 
-    // Freed after the advances that follow, by the thread that retired them.
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (Freed::count.load() < freed + kRetired && std::chrono::steady_clock::now() < deadline) {
-        GDSFPolicy::instance().decideNow();
-        std::this_thread::sleep_for(2ms);
+    // Freed after the two advances that follow, by the thread that retired
+    // them, which looks at its lists as the epoch moves: not at its next
+    // decision, 100 ms after the sweep's.
+    const auto t0 = std::chrono::steady_clock::now();
+    while (Freed::count.load() < freed + kRetired && std::chrono::steady_clock::now() - t0 < 2s) {
+        std::this_thread::sleep_for(1ms);
     }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    INFO(std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms to free them");
     CHECK(Freed::count.load() == freed + kRetired);
+    CHECK(took < 50ms);
     CHECK(Probe::taken().size() == 1);
 }
 
 // #############################################################################
 //
-//  23. A thread that stalls a moment does not hold the advances back
+//  23. At rest, relais-clock waits for the next retire, which wakes it; a
+//      wake it misses is caught at the end of its rest
 //
 // #############################################################################
 
-TEST_CASE("Maintenance - a thread that stalls a moment does not hold the advances back once it retires again",
+TEST_CASE("Maintenance - at rest, relais-clock waits for the next retire, which wakes it",
+          "[maintenance][epoch]")
+{
+    Probe probe;
+    auto& ep = epoch::internal::get_epoch();
+    epoch::memory_pool<Freed> pool;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+
+    // It rests once nothing was retired for kRest.
+    const auto retired_at = now();
+    retire(pool, 1);
+    const auto deadline = retired_at + 2s;
+    while (!ep.resting.load() && now() < deadline) std::this_thread::sleep_for(1ms);
+    REQUIRE(ep.resting.load());
+    CHECK(now() - retired_at >= Advancer::kRest);
+
+    SECTION("[epoch] the next retire wakes it: the epoch advances at once") {
+        const long from = epochNow();
+        const auto t0 = now();
+        retire(pool, 1);
+        CHECK_FALSE(ep.resting.load());  // taken down by the retire
+        while (epochNow() == from && now() - t0 < 500ms) std::this_thread::sleep_for(100us);
+        const auto took = now() - t0;
+        INFO(std::chrono::duration_cast<std::chrono::microseconds>(took).count() << " µs to the advance");
+        CHECK(epochNow() > from);
+        CHECK(took < 20ms);  // not at the end of its rest
+    }
+
+    SECTION("[epoch] a wake it misses: the epoch advances at the end of its rest") {
+        // As a retire that missed the flag: taken down by hand, nothing woken.
+        // The rest ends within kRest, or sooner as the thread wakes to
+        // refresh the clock.
+        ep.resting.store(false);
+        const long from = epochNow();
+        const auto t0 = now();
+        retire(pool, 1);
+        while (epochNow() == from && now() - t0 < 500ms) std::this_thread::sleep_for(1ms);
+        const auto took = now() - t0;
+        INFO(std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms to the advance");
+        CHECK(epochNow() > from);
+        CHECK(took <= Advancer::kRest + 50ms);
+    }
+}
+
+// #############################################################################
+//
+//  24. While a sweep runs, the epoch advances and what a thread retires is
+//      freed
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - while a sweep runs, the epoch advances and what a thread retires is freed",
           "[maintenance][epoch]")
 {
     Probe probe;
     epoch::memory_pool<Freed> pool;
-    constexpr long kRetires = static_cast<long>(GDSFPolicy::kAdvanceRetires);
+    const long freed = Freed::count.load();
 
-    // Retires at a steady pace: the maintenance thread follows them.
-    const auto steady_end = std::chrono::steady_clock::now() + 100ms;
-    while (std::chrono::steady_clock::now() < steady_end) {
-        retire(pool, kRetires / 8);
+    // A sweep that holds the maintenance thread.
+    Probe::hold.store(true);
+    tick(ticksPerSweep());
+    REQUIRE(Probe::awaitEntered(1));
+
+    const long before = epochNow();
+    retire(pool, 1);
+    REQUIRE(awaitFreeable(before));
+    retire(pool, 1);
+    CHECK(Freed::count.load() == freed + 1);
+    CHECK(Probe::entered.load() == 1);  // the sweep still held
+}
+
+// #############################################################################
+//
+//  25. The maintenance thread frees what its sweeps retired a slice at a
+//      time: a pass waits no longer for the exclusion
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - the maintenance thread frees what its sweeps retired a slice at a time",
+          "[maintenance][epoch]")
+{
+    Probe probe;
+    // 100 000 blocks of 2 µs each: 200 ms to free them all.
+    constexpr long kRetired = 100'000;
+    struct SlowFrees {
+        SlowFrees() { Freed::destroy_ns.store(2'000); }
+        ~SlowFrees() { Freed::destroy_ns.store(0); }
+    } slow;
+    const long freed = Freed::count.load();
+    {
+        // A reader holds the epoch back as the sweep retires them: none is
+        // freed yet, the maintenance thread's lists hold them all.
+        auto reader = epoch::EpochGuard::acquire();
+        Probe::retires_per_sweep.store(kRetired);
+        tick(ticksPerSweep());
+        GDSFPolicy::instance().awaitSweeps();
+        Probe::retires_per_sweep.store(0);
+        CHECK(Freed::count.load() == freed);
+    }
+
+    // While the maintenance thread frees them, a forced pass takes the
+    // exclusion again and again: it waits for a slice at most.
+    std::chrono::nanoseconds longest{0};
+    int takes = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (Freed::count.load() < freed + kRetired && std::chrono::steady_clock::now() < deadline) {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            TestInternals::HoldSweepExclusion pass;
+        }
+        longest = std::max<std::chrono::nanoseconds>(longest, std::chrono::steady_clock::now() - t0);
+        ++takes;
         std::this_thread::sleep_for(1ms);
     }
-    // A stall, as when the scheduler preempts the thread: nothing retired for
-    // 20 ms. Then a decision: the next one is 100 ms away, and the rate of
-    // retires the maintenance thread read last is none.
-    std::this_thread::sleep_for(20ms);
-    GDSFPolicy::instance().decideNow();
-    TestInternals::awaitDecision();
-    const long from = epochNow();
 
-    // The thread retires a count again: the epoch advances within the wait
-    // kept while retires are recent, not at the next decision.
-    const auto t0 = std::chrono::steady_clock::now();
-    retire(pool, kRetires);
-    while (epochNow() == from && std::chrono::steady_clock::now() - t0 < 500ms) {
-        std::this_thread::sleep_for(1ms);
-    }
-    const auto took = std::chrono::steady_clock::now() - t0;
-    INFO(std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms to the next advance");
-    CHECK(epochNow() > from);
-    CHECK(took < 60ms);
+    INFO(takes << " passes, the longest wait " <<
+         std::chrono::duration_cast<std::chrono::microseconds>(longest).count() << " µs");
+    CHECK(Freed::count.load() == freed + kRetired);
+    CHECK(takes >= 10);  // the release took a while
+    CHECK(longest < 20ms);
+}
+
+// #############################################################################
+//
+//  26. A long sweep frees what it retired as it goes
+//
+// #############################################################################
+
+TEST_CASE("Maintenance - a long sweep frees what it retired as it goes",
+          "[maintenance][epoch]")
+{
+    Probe probe;
+    constexpr long kRetired = 100;
+    const long freed = Freed::count.load();
+
+    // A sweep that retires, then reads on for a second at most, between two
+    // morsels each millisecond, until what it retired is freed.
+    std::atomic<bool> freed_in_sweep{false};
+    std::function<void()> sweep = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            GDSFPolicy::betweenMorsels();
+            if (Freed::count.load() >= freed + kRetired) {
+                freed_in_sweep.store(true);
+                return;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    Probe::retires_per_sweep.store(kRetired);
+    Probe::during.store(&sweep);
+    tick(ticksPerSweep());
+    GDSFPolicy::instance().awaitSweeps();
+    Probe::retires_per_sweep.store(0);
+
+    CHECK(freed_in_sweep.load());
 }

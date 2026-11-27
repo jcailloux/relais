@@ -211,8 +211,8 @@ class ListMixin : public Base {
                         return listCache().size();
                     },
                     .name = name.c_str(),
-                    .release_fn = +[]() -> bool {
-                        return listCache().tier().map().releaseRetired();
+                    .release_fn = +[](size_t n) -> epoch::retired_left {
+                        return listCache().tier().map().releaseRetired(n);
                     }
                 });
             }

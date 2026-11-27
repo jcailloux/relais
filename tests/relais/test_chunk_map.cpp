@@ -18,7 +18,9 @@
  *   - removals raced against inserts that grow the table keep the live count
  *     exact (run under the sanitizers of the build);
  *   - after full epoch updates, however many, a thread that retires frees
- *     again within a scan of the announcements and a step.
+ *     again within a scan of the announcements and a step;
+ *   - a step that a worker of the first group holds back issues no other
+ *     membarrier as it tries again.
  *
  * Maps are function-local statics: ChunkMap never frees its table (it is meant
  * to be a static singleton), so a static keeps it reachable for leak checkers.
@@ -519,4 +521,52 @@ TEST_CASE("epoch - between advances milliseconds apart, a thread that retires th
     }
     CHECK(ep.epoch_state.load() == state);
     CHECK(ep.get_current() == before + kAdvances);
+}
+
+// A scan of the announcements issues its membarrier once per epoch: a step
+// that a worker of the first group (ids 0 to 7, the slots each step starts
+// with) holds back reads them again at each of the next steps, every 10
+// retires, with no other barrier, however long the worker stays.
+TEST_CASE("epoch - a step that a worker of the first group holds back issues no other membarrier",
+          "[chunkmap][epoch]") {
+    epoch::memory_pool<Freed> pool;
+    auto& ep = epoch::internal::get_epoch();
+    REQUIRE_FALSE(ep.has_advancer());
+    auto retire = [&] { pool.Retire(pool.New()); };
+
+    // A worker of the first group reads, and stays.
+    std::atomic<int> reader_id{-1};
+    std::atomic<bool> leave{false};
+    std::thread reader([&] {
+        epoch::with_epoch([&] {
+            reader_id.store(epoch::internal::worker_id());
+            while (!leave.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        });
+    });
+    struct Leave {
+        std::atomic<bool>& leave;
+        std::thread& reader;
+        ~Leave() { leave.store(true); if (reader.joinable()) reader.join(); }
+    } leave_at_end{leave, reader};
+    while (reader_id.load() < 0) std::this_thread::yield();
+    REQUIRE(reader_id.load() < 8);
+
+    // The epoch moves once past it; the steps from there stop at the first
+    // group.
+    REQUIRE(ep.update_epoch());
+    const long held_at = ep.get_current();
+    const unsigned long barriers = ep.barriers.load();
+    for (int i = 0; i < 10'000; ++i) retire();
+    CHECK(ep.get_current() == held_at);
+    CHECK(ep.barriers.load() - barriers <= 1);
+
+    // Once it leaves, the steps go on: the epoch moves again.
+    leave.store(true);
+    reader.join();
+    long n = 0;
+    while (ep.get_current() == held_at && n < 1'000'000) {
+        retire();
+        ++n;
+    }
+    CHECK(ep.get_current() == held_at + 1);
 }

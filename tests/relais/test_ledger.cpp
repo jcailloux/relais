@@ -458,8 +458,13 @@ TEST_CASE("Ledger - a key's slot, as the score weighs it", "[ledger][slot]")
 
     SECTION("[slot] a page's entry counts what its metadata owns") {
         warmUp();
+        // Every block of the L1 is recorded, from the first tier built on: a
+        // retire list's array this section grows is freed in a later reading.
         std::string key = "page:" + std::string(50, 'q');
-        (void)tier<PageTier>().store(key, makePage(7), makePageMetadata(key, 7));
+        {
+            Recording recording;
+            (void)tier<PageTier>().store(key, makePage(7), makePageMetadata(key, 7));
+        }
         auto found = tier<PageTier>().map().find(key);
         auto* entry = found.asReal();
         REQUIRE(entry != nullptr);
@@ -469,6 +474,7 @@ TEST_CASE("Ledger - a key's slot, as the score weighs it", "[ledger][slot]")
         CHECK(entry->bytes() == blockBytes(PageTier::Map::kEntryOverhead + sizeof(Page), entry->block())
                                     + heapBytes(entry->value) + query_heap);
         found = {};
+        Recording recording;
         emptyAll();
     }
 }

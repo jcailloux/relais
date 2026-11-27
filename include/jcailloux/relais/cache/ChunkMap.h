@@ -453,14 +453,15 @@ public:
     // one guard through a whole chunk (hundreds of milliseconds on a large
     // cache) would hold back the epoch, and the release of everything every
     // thread retires, for as long. Between two morsels, and every so many
-    // removals, the maintenance thread looks at the epoch
-    // (GDSFPolicy::betweenMorsels). What the predicate keeps of an entry
-    // outlives the morsel: the keys to remove are copied out of the table.
+    // removals, the maintenance thread frees a slice of what it retired and
+    // reads the cached bytes again (GDSFPolicy::betweenMorsels). What the
+    // predicate keeps of an entry outlives the morsel: the keys to remove are
+    // copied out of the table.
 
     /// The buckets a cleanup reads under one guard: about a millisecond.
     static constexpr long kMorselBuckets = 4096;
-    /// The removals a cleanup makes between two looks at the epoch, each
-    /// under its own guard.
+    /// The removals a cleanup makes between two calls of
+    /// GDSFPolicy::betweenMorsels, each under its own guard.
     static constexpr size_t kMorselRemovals = 4096;
 
     /// Cleanup a specific chunk of buckets. Pred: bool(const K&, TaggedEntry).
@@ -561,18 +562,22 @@ public:
 
     [[nodiscard]] RetiresInTransit retiresInTransit() { return RetiresInTransit{*this}; }
 
-    /// Frees what the calling thread retired from the map's pools (its
-    /// entries, parlay's links and, for keys kept behind a pointer, its
-    /// nodes) and no reader can still see, as its next retire into each
-    /// would. For the maintenance thread, which frees what its sweeps retired
-    /// after each advance of the epoch, not at its next sweep. Returns
-    /// whether its lists there still hold blocks. Pools shared by the maps of
+    /// Frees up to `n` blocks from each of the map's pools (its entries,
+    /// parlay's links and, for keys kept behind a pointer, its nodes) of what
+    /// the calling thread retired there and no reader can still see, as its
+    /// next retires into each would. For the maintenance thread, which frees
+    /// what its sweeps retired a slice at a time, not at its next sweep.
+    /// Returns what its lists there still hold. Pools shared by the maps of
     /// one key type are freed by any of them.
-    bool releaseRetired() {
-        bool held = pool_.release_retired();
-        held = map_.m.link_pool->release_retired() || held;
-        if constexpr (kIndirectKeys) held = map_.entries_.data_pool->release_retired() || held;
-        return held;
+    epoch::retired_left releaseRetired(size_t n) {
+        epoch::retired_left left = pool_.release_retired(n);
+        auto add = [&left](epoch::retired_left more) {
+            left.ready = left.ready || more.ready;
+            left.waiting = left.waiting || more.waiting;
+        };
+        add(map_.m.link_pool->release_retired(n));
+        if constexpr (kIndirectKeys) add(map_.entries_.data_pool->release_retired(n));
+        return left;
     }
 
     /// Force a GC cycle on the epoch pool.

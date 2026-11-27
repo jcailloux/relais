@@ -82,11 +82,10 @@
   still see it. To find out, the requests themselves scanned the threads,
   every few dozen such values, with a `membarrier` system call, which
   interrupts every core running a thread of the process: up to hundreds of
-  thousands per second under a heavy load of writes. `relais-sweep` now does
-  it, once per 1024 values and at most once per millisecond, and not at all
-  at rest; a long sweep no longer holds back, for as long as it lasts, the
-  release of what the other threads replace. A process without
-  `relais-sweep` (no repository with GDSF or an `l1_ttl`) keeps the old way.
+  thousands per second under a heavy load of writes. A background thread of
+  relais's, `relais-clock`, now does it, at most once per millisecond while
+  such values wait to be freed, and not at all at rest; a long sweep no
+  longer holds back the release of what the other threads replace.
 
 ### Deprecated
 

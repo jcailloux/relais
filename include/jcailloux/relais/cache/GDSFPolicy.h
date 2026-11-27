@@ -25,6 +25,7 @@
 #include <utils/threads/thread_id_pool.h>
 
 #include "jcailloux/relais/cache/CacheMetadata.h"
+#include "jcailloux/relais/cache/EpochAdvancer.h"
 #include "jcailloux/relais/cache/L1Ledger.h"
 #include "jcailloux/relais/cache/Metrics.h"
 #include "jcailloux/relais/runtime/RuntimeThread.h"
@@ -261,12 +262,12 @@ struct RepoRegistryEntry {
     size_t (*sweep_fn)(long chunk_id);  // sweeps the chunk, returns the entries it removed
     size_t (*size_fn)();              // current L1 cache size (entry count)
     const char* name;                 // compile-time repo name (for logging)
-    // Frees what the calling thread retired from the repo's pools and no
-    // reader can still see; returns whether its lists there still hold
-    // blocks. Called by the maintenance thread after each advance of the
-    // epoch, for what its sweeps retired (see GDSFPolicy::advanceEpochLocked).
-    // Null: nothing to free.
-    bool (*release_fn)() = nullptr;
+    // Frees up to n blocks from each of the repo's pools of what the calling
+    // thread retired there and no reader can still see; returns what its
+    // lists there still hold. Called by the maintenance thread, a slice at a
+    // time, for what its sweeps retired (see
+    // GDSFPolicy::releaseOwnRetiredLocked). Null: nothing to free.
+    epoch::retired_left (*release_fn)(size_t n) = nullptr;
 };
 
 /// What the first L1 built warns of when the build and the memory budget do
@@ -366,37 +367,6 @@ private:
     double rate_ = 0.0;
 };
 
-/// The epoch's advances (see GDSFPolicy::advanceEpochLocked): one per
-/// kAdvanceRetires blocks the process retires, at most one per
-/// kAdvanceInterval.
-inline constexpr uint64_t kAdvanceRetires = epoch::internal::epoch_s::advancer_period;
-inline constexpr std::chrono::milliseconds kAdvanceInterval{1};
-
-/// While blocks were retired within kRetiresQuiet, the maintenance thread
-/// looks at the epoch every kActiveEpochWait at least (see epochWait).
-inline constexpr std::chrono::milliseconds kRetiresQuiet{100};
-inline constexpr std::chrono::milliseconds kActiveEpochWait{10};
-
-/// How long the maintenance thread waits before it looks at the epoch again:
-/// the time the next kAdvanceRetires retires take at `rate` per second,
-/// `pending` of them counted already, and kAdvanceInterval at least. While
-/// blocks were retired within kRetiresQuiet (`since_retired`), no longer than
-/// kActiveEpochWait, whatever the rate: a thread that stalls a moment (one
-/// the scheduler preempts) reads as no rate at all, and the advances would
-/// wait for the next decision meanwhile while it retires again. At rest, the
-/// decisions' longest wait, 100 ms.
-[[nodiscard]] inline std::chrono::nanoseconds epochWait(double rate, uint64_t pending,
-                                                        std::chrono::nanoseconds since_retired) noexcept {
-    using namespace std::chrono;
-    if (since_retired >= kRetiresQuiet) return milliseconds{100};
-    nanoseconds wait = kActiveEpochWait;
-    if (rate > 0.0) {
-        const double left = static_cast<double>(kAdvanceRetires - std::min(pending, kAdvanceRetires));
-        wait = std::min<nanoseconds>(wait, duration_cast<nanoseconds>(duration<double>(left / rate)));
-    }
-    return std::max<nanoseconds>(wait, kAdvanceInterval);
-}
-
 }  // namespace detail
 
 // =========================================================================
@@ -419,11 +389,11 @@ inline constexpr std::chrono::milliseconds kActiveEpochWait{10};
 // decideLocked). One sweep at a time for the whole process: sweep_mu_
 // excludes the maintenance thread's sweeps and the forced passes.
 //
-// The maintenance thread also advances the epoch, for every thread, and
-// frees what its own sweeps retired (see advanceEpochLocked): a request that
+// The epoch advances on relais-clock (see EpochAdvancer): a request that
 // retires a block (a value it replaced, evicted or served uncached) pushes it
 // on its thread's list, and frees a block or two of those the epoch moved
-// past twice.
+// past twice. The maintenance thread frees what its own sweeps retired, a
+// slice at a time (see releaseOwnRetiredLocked).
 
 class GDSFPolicy {
 public:
@@ -457,12 +427,14 @@ public:
     /// after is new bytes, each counted as a tick.
     static constexpr uint64_t kStallFraction = 64;
 
-    /// The epoch's advances (see advanceEpochLocked): one per kAdvanceRetires
-    /// blocks the process retires, and before a decision until two followed
-    /// the last block retired; at most one per kAdvanceInterval, none at rest.
-    /// Each is a full scan of the threads, with one membarrier (Linux).
-    static constexpr uint64_t kAdvanceRetires = detail::kAdvanceRetires;
-    static constexpr std::chrono::milliseconds kAdvanceInterval = detail::kAdvanceInterval;
+    /// The maintenance thread frees what its sweeps retired a slice of at
+    /// most this long at a time (see releaseOwnRetiredLocked): between two
+    /// morsels of a sweep, which it delays no longer, and as it waits, where
+    /// a forced pass waits no longer for the exclusion.
+    static constexpr std::chrono::microseconds kReleaseSlice{500};
+    /// The blocks a slice frees from each pool between two looks at the
+    /// clock.
+    static constexpr size_t kReleaseBatch = 64;
 
     /// While a sweep runs, the bytes the budget compares are read again about
     /// this often (see betweenMorsels): the admissions do not wait for the
@@ -547,18 +519,6 @@ public:
     /// freed yet. Held, not cached: the budget does not count them.
     uint64_t transitBytes() const noexcept {
         return transit_bytes_.load(std::memory_order_relaxed);
-    }
-
-    /// How long a reader has held the epoch back: since the maintenance
-    /// thread's first advance that a reader still in the previous epoch
-    /// failed, zero once one succeeds. Meanwhile nothing retired is freed:
-    /// what the L1 evicts stays in transit, and what writes replace stays
-    /// counted as cached, for as long as the reader keeps its view.
-    std::chrono::nanoseconds epochHeldFor() const noexcept {
-        const int64_t since = epoch_held_since_.load(std::memory_order_relaxed);
-        if (since == 0) return std::chrono::nanoseconds::zero();
-        return std::chrono::steady_clock::now().time_since_epoch()
-             - std::chrono::nanoseconds{since};
     }
 
     /// Number of chunks (uniform across all ChunkMaps).
@@ -704,11 +664,11 @@ public:
     /// Called by a scan between two morsels of its chunk, its epoch guard
     /// released, and by its removals every so often (see
     /// ChunkMap::cleanup_chunk). On the maintenance thread, which scans only
-    /// within a sweep or a pass: the epoch advances if due (see
-    /// advanceEpochLocked), and the bytes the budget compares are read again
-    /// about every kRepublishInterval, however long the sweep. Elsewhere (a
-    /// pass on its caller's thread, the drain of what an uncertain write may
-    /// have changed): nothing, but a thread-local load.
+    /// within a sweep or a pass: a slice of what its sweeps retired is freed
+    /// (see releaseOwnRetiredLocked), and the bytes the budget compares are
+    /// read again about every kRepublishInterval, however long the sweep.
+    /// Elsewhere (a pass on its caller's thread, the drain of what an
+    /// uncertain write may have changed): nothing, but a thread-local load.
     static void betweenMorsels() {
         if (on_maintenance_thread_) instance().betweenMorselsLocked();
     }
@@ -879,19 +839,11 @@ private:
     /// Starts the maintenance thread, under maintenance_mu_, as the first tier
     /// enrolls. The epoch and parlay's pool of thread ids are built first, on
     /// this thread, while that tier is under construction: they outlive every
-    /// enrolled tier, and so the thread, stopped as the first one goes. The
-    /// thread is the epoch's advancer from here on, until it ends (see
-    /// serveSweeps).
+    /// enrolled tier, and so the thread, stopped as the first one goes.
     void startMaintenance() {
-        auto& ep = epoch::internal::get_epoch();
+        (void)epoch::internal::get_epoch();
         (void)parlay::num_thread_ids();
-        ep.attach_advancer();
-        try {
-            maintenance_ = std::jthread([this](std::stop_token stop) { serveSweeps(stop); });
-        } catch (...) {
-            ep.detach_advancer();
-            throw;
-        }
+        maintenance_ = std::jthread([this](std::stop_token stop) { serveSweeps(stop); });
     }
 
     /// The forced pass: sweep_fn on every chunk. The caller holds sweep_mu_.
@@ -909,19 +861,12 @@ private:
     /// (see decideLocked), each under the exclusion, which a forced pass
     /// waiting for it takes first; between two, the wait the decision asks
     /// for, which a pass asked for, configure() or a stop request ends
-    /// sooner. The epoch's advances keep a clock of their own: the thread
-    /// also wakes when one is due (see epochWait), and advances the epoch
-    /// then and before each decision (see advanceEpochLocked).
+    /// sooner. Each turn first frees a slice of what its sweeps retired; the
+    /// wait is shorter while its lists hold some (see releaseAt).
     void serveSweeps(const std::stop_token& stop) {
         runtime::detail::nameThisThread("relais-sweep");
         // Holds parlay's pool of thread ids until the thread ends.
         (void)parlay::my_thread_id();
-        // The epoch's advancer while the thread runs, attached as it was
-        // started: the requests' retires take no step of their own meanwhile
-        // (see epoch_s::attach_advancer).
-        struct Detach {
-            ~Detach() { epoch::internal::get_epoch().detach_advancer(); }
-        } advancer;
         on_maintenance_thread_ = true;
         auto decide_at = std::chrono::steady_clock::now();
         while (!stop.stop_requested()) {
@@ -931,7 +876,7 @@ private:
             std::chrono::nanoseconds wait{};
             {
                 std::lock_guard exclusion(sweep_mu_);
-                advanceEpochLocked(now, deciding);
+                releaseOwnRetiredLocked();
                 if (deciding) {
                     wait = decideLocked();
                     // Release: a thread that waits for this decision sees its
@@ -947,7 +892,7 @@ private:
                 decide_at = now + wait;
             }
             std::unique_lock lock(passes_mu_);
-            if (wake_.wait_until(lock, stop, std::min(decide_at, now + epochWait(now)),
+            if (wake_.wait_until(lock, stop, releaseAt(now, decide_at),
                                  [this] { return wake_asked_ || !pass_queue_.empty(); })) {
                 decide_at = now;  // at once
             }
@@ -955,76 +900,52 @@ private:
         }
     }
 
-    /// Advances the epoch for every thread when an advance is due, then frees
-    /// this thread's own retire lists (each repo's release_fn): what its
-    /// sweeps retired, which no request frees. A block is freed at its
-    /// thread's next retire once two advances followed its own. Due once the
-    /// process retired kAdvanceRetires blocks since the last attempt; and
-    /// before a decision (`deciding`), until two advances followed the last
-    /// block retired, and while this thread's lists hold blocks. At most one
-    /// per kAdvanceInterval; none at rest. An advance that a reader holds
-    /// back starts the time epochHeldFor() reads, and is tried again when due
-    /// again. The maintenance thread, under sweep_mu_: a test frees every
-    /// thread's lists under it.
-    void advanceEpochLocked(std::chrono::steady_clock::time_point now, bool deciding) {
-        if (advancerPausedForTesting()) return;
-        auto& ep = epoch::internal::get_epoch();
-        // Read before the advance: what it counts was retired before.
-        const uint64_t retired = ep.retires();
-        // The rate of retires, over kAdvanceInterval at least, and the last
-        // read that saw some.
-        if (now - retires_read_at_ >= kAdvanceInterval) {
-            if (retired != retires_read_) retired_at_ = now;
-            const double seconds = std::chrono::duration<double>(now - retires_read_at_).count();
-            retire_rate_ = retires_read_at_ == std::chrono::steady_clock::time_point{} ? 0.0
-                         : static_cast<double>(retired - retires_read_) / seconds;
-            retires_read_ = retired;
-            retires_read_at_ = now;
+    /// Frees what this thread retired into each repo's pools and no reader
+    /// can still see (each repo's release_fn): what its sweeps retired, which
+    /// no request frees. A slice of kReleaseSlice at most, kReleaseBatch
+    /// blocks per pool between two looks at the clock; the rest at the next
+    /// slice (see releaseAt). The maintenance thread, under sweep_mu_: a test
+    /// frees every thread's lists under it.
+    void releaseOwnRetiredLocked() {
+        const auto until = std::chrono::steady_clock::now() + kReleaseSlice;
+        epoch::retired_left left{};
+        std::lock_guard lock(releases_mu_);
+        for (auto* release : releases_) {
+            if (std::chrono::steady_clock::now() >= until) {
+                left.ready = true;  // not looked at: maybe some
+                break;
+            }
+            epoch::retired_left repo{};
+            do {
+                repo = release(kReleaseBatch);
+            } while (repo.ready && std::chrono::steady_clock::now() < until);
+            left.ready = left.ready || repo.ready;
+            left.waiting = left.waiting || repo.waiting;
         }
-        const bool due = retired - retires_at_attempt_ >= kAdvanceRetires
-                      || (deciding && (retired != retires_two_advances_ || own_retired_));
-        if (!due || now - advanced_at_ < kAdvanceInterval) return;
-        advanced_at_ = now;
-        retires_at_attempt_ = retired;
-        if (ep.update_epoch()) {
-            retires_two_advances_ = std::exchange(retires_one_advance_, retired);
-            epoch_held_since_.store(0, std::memory_order_relaxed);
-        } else if (epoch_held_since_.load(std::memory_order_relaxed) == 0) {
-            epoch_held_since_.store(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
-                std::memory_order_relaxed);
-        }
-        own_retired_ = releaseOwnRetired();
+        own_left_ = left;
+    }
+
+    /// When the maintenance thread frees its lists again, at its next
+    /// decision at the latest: at once while blocks are ready, after the next
+    /// advance of the epoch while others wait for one.
+    std::chrono::steady_clock::time_point releaseAt(std::chrono::steady_clock::time_point now,
+                                                    std::chrono::steady_clock::time_point decide_at) const noexcept {
+        if (own_left_.ready) return now;
+        if (own_left_.waiting) return std::min(decide_at, now + detail::EpochAdvancer::kInterval);
+        return decide_at;
     }
 
     /// betweenMorsels() on the maintenance thread, within a sweep: under
     /// sweep_mu_.
     void betweenMorselsLocked() {
-        const auto now = std::chrono::steady_clock::now();
-        advanceEpochLocked(now, false);
+        releaseOwnRetiredLocked();
         if constexpr (enabled) {
+            const auto now = std::chrono::steady_clock::now();
             if (now - published_at_ >= kRepublishInterval) {
                 published_at_ = now;
                 (void)publish(detail::L1Ledger::read());
             }
         }
-    }
-
-    /// The time until the maintenance thread looks at the epoch again (see
-    /// detail::epochWait), from what the last read of the retires found.
-    std::chrono::nanoseconds epochWait(std::chrono::steady_clock::time_point now) const noexcept {
-        const uint64_t pending = retires_read_ > retires_at_attempt_
-            ? retires_read_ - retires_at_attempt_ : 0;
-        return detail::epochWait(retire_rate_, pending, now - retired_at_);
-    }
-
-    /// Each repo's release_fn (see RepoRegistryEntry), on the calling thread.
-    /// Returns whether its lists still hold blocks.
-    bool releaseOwnRetired() {
-        bool held = false;
-        std::lock_guard lock(releases_mu_);
-        for (auto* release : releases_) held = release() || held;
-        return held;
     }
 
     /// One decision, under sweep_mu_:
@@ -1170,18 +1091,6 @@ private:
     static constexpr bool pausedForTesting() noexcept { return false; }
 #endif
 
-#ifdef RELAIS_BUILDING_TESTS
-    // While set, the maintenance thread stays the epoch's advancer and does
-    // not advance it: as an advancer that runs late (see
-    // TestInternals::PauseAdvancer).
-    static inline std::atomic<bool> advancer_paused_for_testing_{false};
-    static bool advancerPausedForTesting() noexcept {
-        return advancer_paused_for_testing_.load(std::memory_order_relaxed);
-    }
-#else
-    static constexpr bool advancerPausedForTesting() noexcept { return false; }
-#endif
-
     /// Takes sweep_mu_ for a forced pass. While a pass waits for it, the
     /// maintenance thread does not start another sweep: the pass waits for
     /// the sweep in progress at most.
@@ -1323,27 +1232,14 @@ private:
     // As the last refresh under sweep_mu_ read them (see betweenMorsels).
     std::chrono::steady_clock::time_point published_at_{};
 
-    // The epoch's advances, by the maintenance thread alone (see
-    // advanceEpochLocked): the process's retires as the last attempt read
-    // them, and as the last two advances did; as the last read of their rate
-    // did, and that rate, per second; whether this thread's lists held blocks
-    // after the last attempt.
-    uint64_t retires_at_attempt_ = 0;
-    uint64_t retires_one_advance_ = 0;
-    uint64_t retires_two_advances_ = 0;
-    std::chrono::steady_clock::time_point advanced_at_{};
-    uint64_t retires_read_ = 0;
-    std::chrono::steady_clock::time_point retires_read_at_{};
-    std::chrono::steady_clock::time_point retired_at_{};  // the last read that saw retires
-    double retire_rate_ = 0.0;
-    bool own_retired_ = false;
-    // Since when a reader holds the epoch back, in nanoseconds of
-    // steady_clock; 0 while it advances (see epochHeldFor).
-    std::atomic<int64_t> epoch_held_since_{0};
-    // The release_fn of every repo enrolled with one (see releaseOwnRetired):
-    // apart from the registry, whose lock a sweep holds as it scans.
+    // What the maintenance thread's lists held after its last slice (see
+    // releaseOwnRetiredLocked): read and written by that thread alone.
+    epoch::retired_left own_left_{};
+    // The release_fn of every repo enrolled with one (see
+    // releaseOwnRetiredLocked): apart from the registry, whose lock a sweep
+    // holds as it scans.
     std::mutex releases_mu_;
-    std::vector<bool (*)()> releases_;
+    std::vector<epoch::retired_left (*)(size_t)> releases_;
     // Set on the maintenance thread (see betweenMorsels).
     static inline thread_local bool on_maintenance_thread_ = false;
 

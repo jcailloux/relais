@@ -8,8 +8,17 @@
 //     (see attach_advancer), relieves Retire of its steps: while one is
 //     attached, a worker steps only after it retired fallback_retires blocks
 //     into a pool without seeing the epoch move (upstream steps every 10
-//     retires, and starts each scan of the announcements with a membarrier);
-//     each worker counts its retires, which the advancer reads;
+//     retires); each worker counts its retires, which the advancer reads;
+//     an advancer that rests, nothing retired for a while, is woken by the
+//     next retire (see rest);
+//   - a scan of the announcements issues its membarrier once per epoch (see
+//     barrier_once): a step that a worker of the first group holds back, or
+//     a full update that a reader holds back, checks them again without
+//     another (upstream issues one each time a step starts the first group:
+//     a worker held back there costs one every 10 retires of every thread
+//     that steps). Safe: what the barrier made visible stays visible, and a
+//     thread that announces after it reads the epoch it was issued in, or a
+//     later one, which holds back no advance from that epoch;
 //   - a worker readies both its lists when the epoch moved twice since its
 //     current list started (upstream frees the older one only, and the other
 //     one an epoch later, at the worker's next retire then);
@@ -17,7 +26,9 @@
 //     (upstream frees the older list as it turns over): a retire's work stays
 //     constant, with lists of thousands of blocks between two advances, and a
 //     caller that retires under a guard does not hold the epoch back while a
-//     list is freed; the allocator gets a block back for each it hands out.
+//     list is freed; the allocator gets a block back for each it hands out. A
+//     thread that frees its own lists, not at its next retires, frees them a
+//     slice at a time (see release_retired).
 
 // ***************************
 // Epoch-based memory reclamation
@@ -128,6 +139,13 @@ namespace epoch {
     const memory_ledger* transit = nullptr;
   };
 
+  // What a worker's lists in a pool still hold after it freed some of them
+  // (see memory_pool::release_retired).
+  struct retired_left {
+    bool ready = false;    // blocks no reader can see, left to free
+    bool waiting = false;  // blocks the next advances of the epoch ready
+  };
+
   namespace internal {
 
   inline int worker_id() {return parlay::my_thread_id(); }
@@ -177,9 +195,11 @@ struct alignas(64) epoch_s {
   static inline thread_local int tl_cached_ticket = -1;
 
   std::atomic<long> current_epoch;
-  // The advancers attached (see attach_advancer), read by every Retire beside
-  // the epoch.
+  // The advancers attached (see attach_advancer), and whether one rests (see
+  // rest): read by every Retire beside the epoch.
   std::atomic<int> advancers{0};
+  std::atomic<bool> resting{false};
+  std::atomic<void (*)()> wake_advancer{nullptr};
   epoch_s() :
     announcements(std::vector<announce_slot>(max_num_workers)),
     current_epoch(0),
@@ -276,25 +296,38 @@ struct alignas(64) epoch_s {
   void unannounce_ticket(int t) { release_ticket(t); }
 
   // An advancer is a thread that advances the epoch for every worker, by full
-  // update_epoch calls about every advancer_period retires of the process,
-  // and frees its own retire lists as it goes (memory_pool::release_retired).
-  // While one is attached, Retire pushes, frees a block or two of what is
-  // ready, and takes no step: no membarrier, no scan of the announcements on
-  // a worker's path. A worker that retired memory_pool::fallback_retires
+  // update_epoch calls; relais's, at most one per millisecond while blocks
+  // retired wait for one (it reads the counts of retires, see retires). While
+  // one is attached, Retire pushes, frees a block or two of what is ready,
+  // and takes no step: no membarrier, no scan of the announcements on a
+  // worker's path. A worker that retired memory_pool::fallback_retires
   // blocks into a pool without seeing the epoch move (no advancer runs, or
-  // none advances) steps again until it moves.
-  // A block is freed once two advances followed its retire: the lists hold
-  // what the process retired over two or three periods, two to three
-  // thousand blocks at 1024. Each advance costs a scan of the announcements
-  // and a membarrier: a few hundred per second at a moderate rate of
-  // retires. At a high rate an advancer that advances once per millisecond
-  // at most (as relais's does) is bound by its interval instead, from a
-  // million retires per second on at 1024.
-  static constexpr unsigned long advancer_period = 1024;
-
-  void attach_advancer() { advancers.fetch_add(1); }
+  // none advances) steps again until it moves. `wake`, if set, ends an
+  // advancer's rest (see rest).
+  void attach_advancer(void (*wake)() = nullptr) {
+    if (wake != nullptr) wake_advancer.store(wake, std::memory_order_relaxed);
+    advancers.fetch_add(1);
+  }
   void detach_advancer() { advancers.fetch_sub(1); }
   bool has_advancer() { return advancers.load(std::memory_order_relaxed) > 0; }
+
+  // An advancer that waits long, nothing retired for a while, rests: the next
+  // Retire calls the wake it attached with (see wake_if_resting), once. Its
+  // flag is read relaxed and no fence orders it against the counts of
+  // retires: a retire that misses it, as the advancer starts to rest, wakes
+  // nothing, and the advancer sees that retire when its wait ends.
+  void rest(bool on) {
+    if (resting.load(std::memory_order_relaxed) != on)
+      resting.store(on, std::memory_order_relaxed);
+  }
+
+  // Called by each Retire: a load, and the exchange and the wake only while
+  // an advancer rests.
+  void wake_if_resting() {
+    if (resting.load(std::memory_order_relaxed)
+        && resting.exchange(false, std::memory_order_relaxed))
+      if (void (*wake)() = wake_advancer.load(std::memory_order_relaxed)) wake();
+  }
 
   // Counts a block retired by worker `id`, on its own slot.
   void count_retire(size_t id) {
@@ -318,6 +351,24 @@ struct alignas(64) epoch_s {
   using state = size_t;
   std::atomic<state> epoch_state;
 
+  // The membarriers the scans of the announcements issued so far, and the
+  // epoch the last one was issued in (see barrier_once).
+  std::atomic<unsigned long> barriers{0};
+  std::atomic<long> barrier_epoch{-1};
+
+  // The barrier a scan of the announcements needs before it reads them, to
+  // advance the epoch from `e`: once per epoch, whatever the scans that
+  // follow, by any thread. What it made visible (an announcement made
+  // before it) stays visible; a thread that announces after it reads `e` or
+  // a later epoch, which holds back no advance from `e`. A scan that a slot
+  // or a ticket holds back reads them again later without another barrier.
+  void barrier_once(long e) {
+    if (barrier_epoch.load(std::memory_order_acquire) == e) return;
+    epoch_barrier();
+    barriers.fetch_add(1, std::memory_order_relaxed);
+    barrier_epoch.store(e, std::memory_order_release);
+  }
+
   // Attempts to takes num_steps checking the announcement array to
   // see that all slots are up-to-date with the current epoch.  Once
   // they are, the epoch is updated.  Designed to deamortize the cost
@@ -340,7 +391,7 @@ struct alignas(64) epoch_s {
         return new_state;
       return current_state;
     }
-    if (i == 0) epoch_barrier();
+    if (i == 0) barrier_once((long) current_e);
     size_t workers = num_workers();
     if (i == workers) {
       // Scan only allocated tickets (high-water mark) before incrementing epoch
@@ -374,7 +425,7 @@ struct alignas(64) epoch_s {
   // call or another one.
   bool update_epoch() {
     long current_e = get_current();
-    epoch_barrier();
+    barrier_once(current_e);
 
     // check if everyone is done with earlier epochs
     int workers;
@@ -587,6 +638,7 @@ private:
     rotate(pid);
     epoch_s& ep = get_epoch();
     ep.count_retire(i);
+    ep.wake_if_resting();
     // An advancer moves the epoch: no step, unless these lists waited
     // fallback_retires retires for it to move.
     if (ep.has_advancer() && ++pid.unmoved <= fallback_retires) return;
@@ -630,11 +682,11 @@ private:
 
  public:
   // The retires a worker makes into the pool without seeing the epoch move,
-  // an advancer attached, before it steps again (see attach_advancer). The
-  // worker's own retires, apart from advancer_period: an advancer bound by
-  // its interval lets a worker retire thousands of blocks between two
-  // advances, and as many more for each millisecond it runs late. 16384 is
-  // about 10 ms of a thread that retires 1.5 M blocks a second.
+  // an advancer attached, before it steps again (see attach_advancer). An
+  // advancer that advances once per millisecond at most lets a worker retire
+  // thousands of blocks between two advances, and as many more for each
+  // millisecond it runs late. 16384 is about 10 ms of a thread that retires
+  // 1.5 M blocks a second.
   static constexpr long fallback_retires = 16384;
 
   memory_pool() {
@@ -755,15 +807,15 @@ private:
     }
   }
 
-  // Frees what the calling worker retired into the pool and no reader can
-  // still see, all of it at once: for an advancer, which frees its own lists
-  // after each advance, under no guard, not at its next retires. Returns
-  // whether they still hold blocks, which the next advances free.
-  bool release_retired() {
+  // Frees up to `n` blocks of what the calling worker retired into the pool
+  // and no reader can still see, its lists readied first as its next retire
+  // would: for a thread that frees its own lists a slice at a time, under no
+  // guard, not at its next retires. Returns what they still hold.
+  retired_left release_retired(size_t n) {
     old_current& pid = pools[worker_id()];
-    free_ready(pid, pid.ready.size());
-    rotate(pid, true);
-    return !pid.old.empty() || !pid.current.empty();
+    rotate(pid);
+    free_ready(pid, n);
+    return {!pid.ready.empty(), !pid.old.empty() || !pid.current.empty()};
   }
 
   void stats() {}
