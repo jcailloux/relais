@@ -13,6 +13,10 @@
  *   BENCH_CSV=path      — also append one `case;variant;metric;value` line per
  *                         result, values unrounded (default: no file)
  *
+ * A multi-threaded measurement pins its i-th worker thread to the i-th CPU
+ * the process may run on, round robin: under `taskset -c 0,2,4,6,8,10`, six
+ * workers run on CPUs 0, 2, 4, 6, 8 and 10, a seventh on CPU 0 again.
+ *
  * Next to time, each measurement reports the work it did per operation (see
  * IoCounter.h): pg_op, pg_prepare_op, heap_op. Unlike time, these do
  * not depend on the load of the machine.
@@ -58,7 +62,35 @@ namespace io = jcailloux::relais::io;
 // Automatically checks CPU governor and warns if not "performance".
 //
 
+/// The CPUs the process may run on (taskset, cpuset), read once at start,
+/// before BENCH_PIN_CPU narrows the main thread's.
+inline const std::vector<int>& processCpus() {
+    static const std::vector<int> cpus = [] {
+        std::vector<int> v;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (sched_getaffinity(0, sizeof(set), &set) == 0)
+            for (int c = 0; c < CPU_SETSIZE; ++c)
+                if (CPU_ISSET(c, &set)) v.push_back(c);
+        if (v.empty()) v.push_back(0);
+        return v;
+    }();
+    return cpus;
+}
+
+/// Pins the calling thread, the i-th worker of a measurement, to the i-th of
+/// processCpus(), round robin.
+inline void pinWorker(int i) {
+    const auto& cpus = processCpus();
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpus[static_cast<size_t>(i) % cpus.size()], &mask);
+    sched_setaffinity(0, sizeof(mask), &mask);
+}
+
 static const bool bench_env_ready = [] {
+    (void)processCpus();
+
     // 1. Optional CPU pinning
     if (auto* env = std::getenv("BENCH_PIN_CPU")) {
         int core = std::atoi(env);
@@ -349,10 +381,7 @@ inline auto measureParallel(int num_threads, int ops_per_thread, Fn&& fn) {
 
     for (int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&, i]() {
-            cpu_set_t mask;
-            CPU_ZERO(&mask);
-            CPU_SET(i % std::thread::hardware_concurrency(), &mask);
-            sched_setaffinity(0, sizeof(mask), &mask);
+            pinWorker(i);
 
             ready.count_down();
             go.wait();
@@ -426,10 +455,7 @@ inline DurationResult measureDuration(int num_threads, Fn&& fn) {
     for (int i = 0; i < num_threads; ++i) {
         ops_counts[i].store(0);
         threads.emplace_back([&, i]() {
-            cpu_set_t mask;
-            CPU_ZERO(&mask);
-            CPU_SET(i % std::thread::hardware_concurrency(), &mask);
-            sched_setaffinity(0, sizeof(mask), &mask);
+            pinWorker(i);
 
             ready.count_down();
             go.wait();
