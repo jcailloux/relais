@@ -1433,7 +1433,7 @@ TEST_CASE("Concurrency - entity notes vs concurrent reads, fills, seals and drai
 //  15. Concurrent upsert on a shared assigned-PK key
 //
 //  Upsert composes the update-model primitives on the shared static caches:
-//  a pre-image discriminant, then L1 onMutation+storeThrough of
+//  a pre-image discriminant, then L1 storeThrough of
 //  the committed RETURNING row. N threads upsert the SAME key — the first resolves to INSERT, the rest to in-place UPDATE, each
 //  racing the others' store-through and generation bump on that one slot. Worker
 //  threads assert only robustness (the `parallel` error counter); correctness is

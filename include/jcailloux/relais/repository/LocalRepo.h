@@ -204,10 +204,8 @@ public:
     }
 
     /// Upsert entity and cache it (store-through the committed row, see
-    /// storeThrough). Returns epoch-guarded view. Unlike insert, a pre-existing
-    /// L1 value must be superseded cleanly: onMutation applies the update
-    /// penalty to a ghost — this is upsert-L1 = update-L1, not insert. On an
-    /// uncertain outcome, evict L1 by precaution (local, cannot fail).
+    /// storeThrough). Returns epoch-guarded view. On an uncertain outcome,
+    /// evict L1 by precaution (local, cannot fail).
     static io::Task<cache::CacheView<E>> upsert(const E& entity)
         requires UpsertableEntity<E, Key> && HasUpsertSql<E> && (!Cfg.read_only)
     {
@@ -216,10 +214,7 @@ public:
             const uint64_t snap = Recheck::snapshot(key);
             bool coalesced = false;
             auto result = co_await Base::upsertRaw(entity, &coalesced);
-            if (result) {
-                if (!coalesced) tier().onMutation(result->key());
-                co_return settleKeyed(key, snap, coalesced, std::move(*result));
-            }
+            if (result) co_return settleKeyed(key, snap, coalesced, std::move(*result));
             co_return {};
         } catch (const io::PgUncertainError& e) {
             detail::precautionSync(e.settleTicket(), [key = entity.key()] { evict(key); });
@@ -352,7 +347,6 @@ protected:
                 } else if (!outcome.after) {
                     evict(id);
                 } else {
-                    tier().onMutation(id);
                     // The tiers above read `after` only with the pre-image.
                     if constexpr (WithBefore)
                         storeThrough(id, snap, std::as_const(*outcome.after));
@@ -735,7 +729,6 @@ private:
                                                    typename Base::Patched&& patched) {
         if (patched.coalesced)
             return {std::move(patched.before), uncachedView(std::move(patched.after))};
-        tier().onMutation(id);
         return {std::move(patched.before),
                 storeThroughAndView(id, snap, std::move(patched.after))};
     }
@@ -755,15 +748,16 @@ private:
         return storeThroughAndView(key, snap, std::move(row));
     }
 
-    /// Store a committed row through. `snap` is the key's recheck slot, read
-    /// before the write was sent. The bump makes a read-fill that fetched the
-    /// previous version fail its recheck. PostgreSQL orders two writes on one
-    /// row, but each result is handled by the loop that sent it, the older one
-    /// possibly last: if the slot moved since `snap`, this row may be older
-    /// than what L1 holds, and the key is evicted instead (empty hit). `row`
-    /// is moved or copied only once the bump succeeded. A mutation landing
-    /// during the store is caught by the check after it, as for a read-fill
-    /// (see RecheckGuard::changed).
+    /// Store a committed row through, its copy scored as CacheTier::store
+    /// says. `snap` is the key's recheck slot, read before the write was
+    /// sent. The bump makes a read-fill that fetched the previous version
+    /// fail its recheck. PostgreSQL orders two writes on one row, but each
+    /// result is handled by the loop that sent it, the older one possibly
+    /// last: if the slot moved since `snap`, this row may be older than what
+    /// L1 holds, and the key is evicted instead (empty hit). `row` is moved
+    /// or copied only once the bump succeeded. A mutation landing during the
+    /// store is caught by the check after it, as for a read-fill (see
+    /// RecheckGuard::changed).
     template<typename Row>
     static typename Tier::Hit storeThrough(const Key& id, uint64_t snap, Row&& row) {
         if (!Recheck::bumpFrom(id, snap)) {

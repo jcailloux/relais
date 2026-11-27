@@ -15,7 +15,9 @@
  *  10. ScoreHistogram          — record, thresholdForBytes, mergeEMA
  * 10b. Decay over periods      — periods at once leave what a sweep per period
  *                                 would
- *  12. Access count persistence — mergeFrom on upsert with kUpdatePenalty
+ *  12. A write's count          — the copy takes over the count of the key's
+ *                                 previous copy or ghost, less a sixteenth of
+ *                                 an access per write
  *  14. Ghost admission control — ghost/promotion/counter bumps
  * 14b. One admission for every fill — find(), findMany() and a list page
  *                                 take the same decision on the same state
@@ -778,45 +780,114 @@ TEST_CASE("GDSF - periods applied at once leave what a sweep per period would",
 
 // #############################################################################
 //
-//  12. GDSF - access count persistence on upsert (mergeFrom)
+//  12. GDSF - a write's copy takes over the count, less a write's penalty
 //
 // #############################################################################
+//
+// A copy earns the reads it serves. A write's copy takes over the count of the
+// key's previous copy, or of its ghost, less one unit (a sixteenth of an
+// access) per write: at equal reads, the copy written leaves first; a copy
+// read clearly more often keeps its rank however often it is written.
 
-TEST_CASE("GDSF - access count persistence on upsert",
+namespace {
+
+/// The count of a repo's entry, read without bumping it.
+template<typename Repo>
+uint32_t entryCount(int64_t id) {
+    auto meta = TestInternals::getEntityGDSFMetadata<Repo>(id);
+    REQUIRE(meta.has_value());
+    return meta->access_count;
+}
+
+/// A patch, whose committed row is stored through.
+template<typename Repo>
+void writeValue(int64_t id, int32_t value) {
+    using jcailloux::relais::entity::set;
+    REQUIRE(sync(Repo::patch(id, set<TestItemEntity::Field::value>(value))));
+}
+
+/// Reads an item `n` times, the first read storing it.
+template<typename Repo>
+void readTimes(int64_t id, int n) {
+    for (int i = 0; i < n; ++i) REQUIRE(sync(Repo::find(id)));
+}
+
+/// Sweeps with the threshold between two entries' scores: the lower one is
+/// evicted, the higher one stays.
+template<typename Repo>
+void sweepBetween(int64_t low, int64_t high) {
+    auto s_low = TestInternals::getEntityGDSFScore<Repo>(low);
+    auto s_high = TestInternals::getEntityGDSFScore<Repo>(high);
+    REQUIRE(s_low.has_value());
+    REQUIRE(s_high.has_value());
+    REQUIRE(*s_low < *s_high);
+    TestInternals::setThreshold((*s_low + *s_high) / 2.0f);
+    sweepAllAndWait<Repo>();
+    CHECK_FALSE(TestInternals::getEntityGDSFMetadata<Repo>(low).has_value());
+    CHECK(TestInternals::getEntityGDSFMetadata<Repo>(high).has_value());
+}
+
+} // namespace
+
+TEST_CASE("GDSF - a write's copy takes over the count, less a write's penalty",
           "[integration][db][gdsf][merge]")
 {
     TransactionGuard tx;
     resetRepos<GDSFItemRepo>();
+    constexpr uint32_t kAccess = GDSFScoreData::kCountScale;
 
-    SECTION("[merge] upsert preserves access_count with kUpdatePenalty") {
+    SECTION("[merge] over a cached copy: its count, less one unit per write") {
         auto id = insertTestItem("merge_item", 10);
+        readTimes<GDSFItemRepo>(id, 21);
+        REQUIRE(entryCount<GDSFItemRepo>(id) == 21 * kAccess);
 
-        // Populate + 20 cache hits -> access_count = 21 * kCountScale
-        sync(GDSFItemRepo::find(id));
-        for (int i = 0; i < 20; ++i) sync(GDSFItemRepo::find(id));
-
-        auto meta_before = TestInternals::getEntityGDSFMetadata<GDSFItemRepo>(id);
-        uint32_t count_before = meta_before->access_count;
-        REQUIRE(count_before == 21 * GDSFScoreData::kCountScale);
-
-        // Re-populate (update cache entry -> triggers mergeFrom)
-        TestInternals::putInCache<GDSFItemRepo>(id,
-            *sync(GDSFItemRepo::find(id)));
-
-        auto meta_after = TestInternals::getEntityGDSFMetadata<GDSFItemRepo>(id);
-        uint32_t count_after = meta_after->access_count;
-
-        // After mergeFrom: access_count = old_count * kUpdatePenalty
-        // (the new entry starts with kCountScale, but mergeFrom overwrites with penalized old count)
-        uint32_t expected = static_cast<uint32_t>(
-            static_cast<float>(count_before) * GDSFScoreData::kUpdatePenalty);
-
-        // Note: there's an additional kCountScale bump from the find() in putInCache arg
-        // The exact value depends on whether find() bumps before or after the upsert
-        REQUIRE(count_after > 0);
-        // The penalized count should be less than the original
-        REQUIRE(count_after < count_before + GDSFScoreData::kCountScale);
+        writeValue<GDSFItemRepo>(id, 11);
+        CHECK(entryCount<GDSFItemRepo>(id) == 21 * kAccess - 1);
+        for (int32_t v = 12; v < 31; ++v) writeValue<GDSFItemRepo>(id, v);
+        CHECK(entryCount<GDSFItemRepo>(id) == 21 * kAccess - 20);
+        readTimes<GDSFItemRepo>(id, 1);  // a read counts a whole access, as ever
+        CHECK(entryCount<GDSFItemRepo>(id) == 22 * kAccess - 20);
     }
+
+    SECTION("[merge] over a ghost: the ghost's count, less one unit") {
+        auto id = insertTestItem("merge_ghost", 10);
+        TestInternals::seedAvgConstructionTime<GDSFItemRepo>(10.0f);
+        TestInternals::setThreshold(100.0f);  // every read ghosted
+        readTimes<GDSFItemRepo>(id, 3);
+        auto ghost = TestInternals::getGhostData<GDSFItemRepo>(id);
+        REQUIRE(ghost.has_value());
+        REQUIRE(ghost->access_count == 3 * kAccess);
+
+        writeValue<GDSFItemRepo>(id, 11);
+        CHECK(entryCount<GDSFItemRepo>(id) == 3 * kAccess - 1);
+    }
+
+    SECTION("[merge] a key the L1 holds nothing of: one access") {
+        auto id = insertTestItem("merge_fresh", 10);
+        writeValue<GDSFItemRepo>(id, 11);
+        CHECK(entryCount<GDSFItemRepo>(id) == kAccess);
+    }
+
+    SECTION("[merge] at equal reads, the copy written leaves first") {
+        auto written = insertTestItem("equal_w", 1);
+        auto kept = insertTestItem("equal_k", 1);
+        readTimes<GDSFItemRepo>(written, 10);
+        readTimes<GDSFItemRepo>(kept, 10);
+        writeValue<GDSFItemRepo>(written, 2);
+        sweepBetween<GDSFItemRepo>(written, kept);
+    }
+
+    SECTION("[merge] a copy read twice as often keeps its rank through 20 writes") {
+        auto hot = insertTestItem("rank_hot", 1);
+        auto warm = insertTestItem("rank_wrm", 1);
+        readTimes<GDSFItemRepo>(hot, 40);
+        readTimes<GDSFItemRepo>(warm, 20);
+        for (int32_t v = 2; v < 22; ++v) writeValue<GDSFItemRepo>(hot, v);
+        REQUIRE(entryCount<GDSFItemRepo>(hot) == 40 * kAccess - 20);
+        sweepBetween<GDSFItemRepo>(warm, hot);
+    }
+
+    resetRepos<GDSFItemRepo>();
 }
 
 

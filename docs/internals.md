@@ -420,7 +420,7 @@ Fetch old entity (pre-image; only if lists/cross-inval in the chain)
       v
 INSERT … ON CONFLICT DO UPDATE … RETURNING
       |
-      +-- success ------> store-through L1 (onMutation + storeThrough)
+      +-- success ------> store-through L1 (storeThrough)
       |                    lists: old ? onEntityUpdated(old,new) : onEntityCreated(new)
       |                    cross: old ? propagateUpdate(old,new)  : propagateCreate(new)
       |
@@ -431,8 +431,9 @@ INSERT … ON CONFLICT DO UPDATE … RETURNING
 ```
 
 The create/update discriminant is `old.has_value()` from the pre-image — the same
-machinery `update` uses. `onMutation` (absent from `insert`) applies the update
-penalty to a ghost. `storeThrough` bumps the key's recheck slot, so a concurrent
+machinery `update` uses. With GDSF, the copy takes over the access count of the
+key's previous copy, or of its ghost, less a sixteenth of an access, as every
+write's copy does. `storeThrough` bumps the key's recheck slot, so a concurrent
 read-fill cannot reinstate the old value, and evicts the key instead of storing
 when the slot moved since the statement was sent: another write on the key was
 handled meanwhile, possibly one committed later on another loop.

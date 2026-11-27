@@ -138,7 +138,8 @@ struct ListCacheMetadataImpl : cache::detail::CacheMetadata<true, true> {
         , construction_time_us(cost_us)
     {}
 
-    /// Merge access history from old entry on upsert (kUpdatePenalty applied).
+    /// Takes over the count of the page this one replaces (see
+    /// GDSFScoreData::inheritedCount).
     void mergeFrom(const ListCacheMetadataImpl& old) {
         Base::mergeFrom(old);
     }

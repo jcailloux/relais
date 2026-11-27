@@ -214,6 +214,12 @@
   cached. Each sweep that removed entries, expired or evicted, held their
   release back further: after a busy spell, for thousands of writes and reads
   to come. Sweeps no longer delay it.
+- **A value written often lost its rank in the L1 cache, however often it was
+  read** (GDSF builds): each write took 5 % of the reads its copy had counted.
+  A write now takes a sixteenth of one read: at equal reads, the value written
+  more often is evicted first, and a value read more often keeps its rank. A
+  write to a key the L1 counts reads of without caching it starts from those
+  reads, not from one.
 
 ## [4.0.0] - 2026-10-22
 

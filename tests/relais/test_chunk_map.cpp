@@ -7,6 +7,9 @@
  *   - remove_if tests and removes in one step: a failing predicate leaves the
  *     entry in place (same entry, still counted), a ghost is never removed;
  *   - update_ghost on an absent key leaves no placeholder behind;
+ *   - with GDSF metadata, an upsert takes over the count of the key's previous
+ *     entry, or of its ghost, less a write's penalty, down to 0; a key with
+ *     neither keeps the count it is given;
  *   - size() counts the real entries only, whatever sequence of ghost, real
  *     and placeholder states a key goes through, including under concurrency;
  *   - a scan visits the keys of the range it computed, each once, though the
@@ -35,6 +38,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "jcailloux/relais/cache/CacheMetadata.h"
 #include "jcailloux/relais/cache/ChunkMap.h"
 #include "fixtures/RelaisTestAccessors.h"
 
@@ -118,6 +122,39 @@ TEST_CASE("ChunkMap - update_ghost leaves no placeholder on an absent key", "[ch
     REQUIRE(map.insert_ghost(2, 1, 64, 0));
     map.update_ghost(2, bumpGhost);
     CHECK(map.find(2).ghostCount() == 2);
+}
+
+TEST_CASE("ChunkMap - an upsert takes over the count of what it replaces, less a write's penalty",
+          "[chunkmap]") {
+    using Score = jcailloux::relais::cache::detail::GDSFScoreData;
+    using Meta = jcailloux::relais::cache::detail::CacheMetadata<true, false>;
+    using GMap = ChunkMap<int64_t, int, Meta, /*HasGhost=*/true>;
+    static GMap map;
+    constexpr uint32_t kAccess = Score::kCountScale;
+    STATIC_REQUIRE(Score::kWritePenalty == 1);
+    auto count = [](int64_t key) -> uint32_t {
+        auto r = map.find(key);
+        REQUIRE(r.asReal());
+        return r.asReal()->metadata.rawCount();
+    };
+
+    map.upsert(1, 10, Meta(5 * kAccess));   // nothing before: the count given
+    CHECK(count(1) == 5 * kAccess);
+    map.upsert(1, 11, Meta(kAccess));       // over an entry: its count, less one unit
+    CHECK(count(1) == 5 * kAccess - 1);
+    map.upsert(1, 12, Meta(kAccess));
+    CHECK(count(1) == 5 * kAccess - 2);
+
+    REQUIRE(map.insert_ghost(2, 3 * kAccess, 64, 0));
+    map.upsert(2, 20, Meta(kAccess));       // over a ghost: its count, less one unit
+    CHECK(count(2) == 3 * kAccess - 1);
+
+    map.upsert(3, 30, Meta(0));             // down to 0, not below
+    map.upsert(3, 31, Meta(kAccess));
+    CHECK(count(3) == 0);
+    REQUIRE(map.insert_ghost(4, 0, 64, 0));
+    map.upsert(4, 40, Meta(kAccess));
+    CHECK(count(4) == 0);
 }
 
 TEST_CASE("ChunkMap - size counts real entries across ghost transitions", "[chunkmap]") {

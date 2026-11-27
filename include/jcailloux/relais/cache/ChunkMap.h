@@ -29,11 +29,15 @@ namespace relais_test { struct TestInternals; }
 namespace jcailloux::relais::cache::detail {
 
 // =============================================================================
-// Mergeable concept — metadata that preserves access history across upserts
+// Mergeable concepts — metadata that takes over the access history of what an
+// upsert replaces: the key's previous entry, or its ghost
 // =============================================================================
 
 template<typename T>
 concept Mergeable = requires(T& a, const T& b) { a.mergeFrom(b); };
+
+template<typename T>
+concept GhostMergeable = requires(T& a, uint32_t count) { a.mergeFromGhost(count); };
 
 // =============================================================================
 // Fast hashing — splitmix64 for integers, wyhash for strings/bytes
@@ -257,6 +261,8 @@ public:
     /// NEW entry. EpochGuard is acquired BEFORE the Upsert to protect the new
     /// entry from concurrent Upsert + Retire by another thread.
     /// Old real entry is retired via pool. Old ghost is a no-op (inline data).
+    /// The new entry's metadata takes over the history of what it replaces,
+    /// as the Upsert reads it (see mergeHistory).
     FindResult upsert(const K& key, V value, Metadata meta = {}) {
         auto hk = make_key(key);
         map_.prefetch_for(hk);
@@ -265,11 +271,7 @@ public:
         auto new_te = TaggedEntry::fromReal(static_cast<EntryHeader*>(new_entry));
         auto old = map_.Upsert_in_epoch(hk,
             [&](std::optional<TaggedEntry> opt) -> TaggedEntry {
-                if constexpr (Mergeable<Metadata>) {
-                    if (opt && opt->isReal()) {
-                        new_entry->metadata.mergeFrom(opt->template asReal<EntryHeader>()->metadata);
-                    }
-                }
+                if (opt) mergeHistory(new_entry->metadata, *opt);
                 return new_te;
             });
         bool inserted = !old.has_value();
@@ -293,11 +295,7 @@ public:
         auto new_te = TaggedEntry::fromReal(static_cast<EntryHeader*>(new_entry));
         auto old = map_.Upsert_in_epoch(hk,
             [&](std::optional<TaggedEntry> opt) -> TaggedEntry {
-                if constexpr (Mergeable<Metadata>) {
-                    if (opt && opt->isReal()) {
-                        new_entry->metadata.mergeFrom(opt->template asReal<EntryHeader>()->metadata);
-                    }
-                }
+                if (opt) mergeHistory(new_entry->metadata, *opt);
                 return new_te;
             });
         bool inserted = !old.has_value();
@@ -608,6 +606,17 @@ public:
     }
 
 private:
+    /// The new entry's metadata takes over the access history of the key's
+    /// previous entry, or of its ghost, where the metadata keeps one.
+    static void mergeHistory(Metadata& fresh, const TaggedEntry& previous) {
+        if constexpr (Mergeable<Metadata>) {
+            if (previous.isReal()) fresh.mergeFrom(previous.template asReal<EntryHeader>()->metadata);
+        }
+        if constexpr (HasGhost && GhostMergeable<Metadata>) {
+            if (previous.isGhost()) fresh.mergeFromGhost(previous.ghostCount());
+        }
+    }
+
     // What the map's pools report to the L1 ledger: each entry at its own
     // count, each node of a key kept behind a pointer, each overflow link;
     // and what a sweep gives up, in transit until freed (see

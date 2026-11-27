@@ -17,13 +17,21 @@ namespace jcailloux::relais::cache::detail {
 //
 // bumpScore = fetch_add(kCountScale) — one lock xadd, zero CAS.
 // Decay is applied inline during cleanup (single writer per chunk).
+// A copy stored over the key's previous copy, or its ghost, takes over its
+// count, less a write's penalty (see inheritedCount).
 //
 // Inherited by CacheMetadata<true, false> and CacheMetadata<true, true>.
 // Size: 4 bytes (was 8 bytes with score + last_generation).
 
 struct GDSFScoreData {
     static constexpr uint32_t kCountScale = 16;
-    static constexpr float kUpdatePenalty = 0.95f;
+    /// What a write takes from the count its copy takes over: one unit, a
+    /// sixteenth of an access. A copy earns the reads it serves; a stored
+    /// write costs an allocation, a copy and a retire for the same reads. At
+    /// equal reads, the copy written leaves first under pressure; a copy read
+    /// clearly more often keeps its rank however often it is written (one
+    /// read outweighs 16 writes).
+    static constexpr uint32_t kWritePenalty = 1;
 
     mutable std::atomic<uint32_t> access_count{0};
 
@@ -43,13 +51,22 @@ struct GDSFScoreData {
              / static_cast<float>(std::max(memory_usage, size_t{1}));
     }
 
-    /// Merge access history from old entry on upsert.
-    /// Applies kUpdatePenalty so frequently-updated entities see score erode.
+    /// The count a copy stored over the key's previous copy, or its ghost,
+    /// starts from: theirs, less a write's penalty, down to 0.
+    static constexpr uint32_t inheritedCount(uint32_t previous) noexcept {
+        return previous - std::min(previous, kWritePenalty);
+    }
+
+    /// Takes over the count of the copy this one replaces (see
+    /// inheritedCount).
     void mergeFrom(const GDSFScoreData& old) {
-        uint32_t c = old.access_count.load(std::memory_order_relaxed);
-        access_count.store(
-            static_cast<uint32_t>(static_cast<float>(c) * kUpdatePenalty),
-            std::memory_order_relaxed);
+        access_count.store(inheritedCount(old.rawCount()), std::memory_order_relaxed);
+    }
+
+    /// Takes over the count of the ghost this copy replaces (see
+    /// inheritedCount).
+    void mergeFromGhost(uint32_t ghost_count) {
+        access_count.store(inheritedCount(ghost_count), std::memory_order_relaxed);
     }
 
     /// Self-reference for concept detection (GDSFAware).

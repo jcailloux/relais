@@ -173,10 +173,13 @@ public:
     // =========================================================================
 
     /// Upsert value + metadata, without admission: the store of a write.
-    /// Returns Hit pointing to the stored entry. Ticks the sweep counter, as a
-    /// fill does: a load that only writes is swept all the same, back under
-    /// the budget and rid of its expired entries. A value read from the
-    /// database goes through admitFill instead.
+    /// Returns Hit pointing to the stored entry. With GDSF, the copy takes
+    /// over the count of the key's previous copy, or of its ghost, less a
+    /// write's penalty (see GDSFScoreData::inheritedCount); a key the L1 has
+    /// no trace of starts from `m`'s. Ticks the sweep counter, as a fill
+    /// does: a load that only writes is swept all the same, back under the
+    /// budget and rid of its expired entries. A value read from the database
+    /// goes through admitFill instead.
     Hit store(const Key& key, Value&& v, Metadata m) {
         auto hk = Map::make_key(key);
         auto r = map_.upsert(hk, std::move(v), std::move(m));
@@ -301,6 +304,8 @@ public:
         auto hk = Map::make_key(key);
         auto r = map_.upsert(hk, std::move(v), std::move(meta));
         if constexpr (kHasGDSF) {
+            // The store took the ghost's count as a write does; a fill counts
+            // this access on top of it, the count it was scored with.
             if (has_ghost) {
                 r.entry()->metadata.gdsfData().access_count.store(
                     count, std::memory_order_relaxed);
@@ -561,26 +566,10 @@ public:
     }
 
     // =========================================================================
-    // Ghost write-path
+    // Ghosts
     // =========================================================================
 
-    /// Remove ghost + apply update penalty (called on write paths).
-    void onMutation(const Key& key) {
-        if constexpr (kHasGDSF) {
-            auto r = map_.find(key);
-            if (r && r.isGhost()) {
-                // Apply update penalty before removal
-                uint32_t count = r.ghostCount();
-                uint32_t penalized = static_cast<uint32_t>(
-                    static_cast<float>(count) * GDSFScoreData::kUpdatePenalty);
-                map_.update_ghost(key, [penalized](TaggedEntry te) {
-                    return te.withGhostCount(penalized);
-                });
-            }
-        }
-    }
-
-    /// Remove ghost entry only (no penalty). Used by evict paths.
+    /// Remove ghost entry only.
     void removeGhost(const Key& key) {
         if constexpr (kHasGDSF) {
             auto r = map_.find(key);
