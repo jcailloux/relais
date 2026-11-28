@@ -34,7 +34,10 @@
 //     per worker, so that a guard can end on another thread; the top of the
 //     free tickets carries a count of its changes (see ticket_free_head), so a
 //     ticket is lent to one guard at a time: lent to two, the first one's end
-//     would let the epoch advance past the second one's reads.
+//     would let the epoch advance past the second one's reads; the ticket a
+//     thread keeps for its next guard goes back to the free tickets at the
+//     thread's end (see ticket_pocket): kept, threads that come and go would
+//     use them all up.
 
 // ***************************
 // Epoch-based memory reclamation
@@ -207,7 +210,38 @@ struct alignas(64) epoch_s {
   // be taken and given back meanwhile, its successor rewritten: that read is
   // then stale, and the pop's CAS fails.
   std::atomic<int> ticket_next[max_tickets];
-  static inline thread_local int tl_cached_ticket = -1;
+
+  // A thread's pocket: the ticket its last guard gave back, which its next
+  // guard of the same epoch takes without a CAS on the top of the stack.
+  // `ticket` holds a ticket of `owner`, or else one of the states below, with
+  // `owner` null. One pocket per thread for all epochs: a private epoch_s
+  // outlives the threads that gave its tickets back. No destructor: GCC
+  // reaches a thread_local that has one through a call that checks its
+  // initialization, on each access. ticket_pocket_return gives it back.
+  struct ticket_pocket {
+    epoch_s* owner;
+    int ticket;
+  };
+  static constexpr int pocket_empty = -1;
+  static constexpr int pocket_unarmed = -2;  // empty, its return not armed yet
+  static constexpr int pocket_closed = -3;   // returned: holds nothing more
+  static inline thread_local ticket_pocket tl_pocket{nullptr, pocket_unarmed};
+
+  // At the thread's end, gives the pocket's ticket back to the stack of its
+  // epoch, and closes the pocket: a guard that ends after that, in another
+  // thread_local's destructor, gives its ticket back to the stack. Armed by
+  // its first use on the thread, as the pocket first fills. A thread that
+  // ends after the global epoch was destroyed, with the statics, writes to
+  // the links and top of its stack only: atomics without a destructor, in
+  // storage that stays.
+  struct ticket_pocket_return {
+    ~ticket_pocket_return() {
+      ticket_pocket& p = tl_pocket;
+      if (p.owner != nullptr) p.owner->push_free_ticket(p.ticket);
+      p = {nullptr, pocket_closed};
+    }
+  };
+  static inline thread_local ticket_pocket_return tl_pocket_return;
 #ifdef RELAIS_BUILDING_TESTS
   // While set, called by each pop between its read of the top and its CAS.
   static inline std::atomic<void (*)()> ticket_pop_pause{nullptr};
@@ -272,8 +306,13 @@ struct alignas(64) epoch_s {
 
   // Ticket-based announce/unannounce (thread-hop safe)
   int acquire_ticket() {
-    int t = tl_cached_ticket;
-    if (t >= 0) { tl_cached_ticket = -1; return t; }
+    ticket_pocket& p = tl_pocket;
+    int t;
+    if (p.owner == this) {
+      t = p.ticket;
+      p = {nullptr, pocket_empty};
+      return t;
+    }
     // The acquire read of the top orders the read of its successor after the
     // push that put it there; a later push of the same ticket rewrote it, but
     // also changed the count, and the CAS fails.
@@ -293,7 +332,29 @@ struct alignas(64) epoch_s {
 
   void release_ticket(int t) {
     tickets[t].epoch.store(-1l, std::memory_order_release);
-    if (tl_cached_ticket < 0) { tl_cached_ticket = t; return; }
+    ticket_pocket& p = tl_pocket;
+    if (p.ticket == pocket_empty) {
+      p = {this, t};
+      return;
+    }
+    release_ticket_slow(t);
+  }
+
+  // A pocket not armed yet (the thread's first fill arms its return), full or
+  // closed. Out of line: inlined, it made GCC stop inlining the destructor of
+  // a guard moved from, which then costs a call that does nothing.
+  [[gnu::noinline]] void release_ticket_slow(int t) {
+    ticket_pocket& p = tl_pocket;
+    if (p.ticket == pocket_unarmed) {
+      static_cast<void>(&tl_pocket_return);  // its first use arms it
+      p = {this, t};
+      return;
+    }
+    push_free_ticket(t);
+  }
+
+  // Puts t on top of the free tickets.
+  void push_free_ticket(int t) {
     uint64_t head = ticket_free_head.load(std::memory_order_relaxed);
     do { ticket_next[t].store(free_head_ticket(head), std::memory_order_relaxed); }
     while (!ticket_free_head.compare_exchange_weak(

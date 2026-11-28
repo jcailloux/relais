@@ -224,6 +224,10 @@
   when threads opened and closed views at the same time: two views could share
   the one mark that kept what they read from being freed, and the first to
   close let it go. Each view now keeps what it reads until it closes.
+- **A process aborted once 4096 threads that had read the L1 had ended**
+  (`epoch: out of tickets`), as with a thread started per task: each thread
+  kept one of the 4096 marks views take, for its next view, and its end did
+  not give it back. A thread's end now gives it back.
 
 ## [4.0.0] - 2026-10-22
 
