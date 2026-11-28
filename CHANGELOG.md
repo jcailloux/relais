@@ -220,6 +220,10 @@
   more often is evicted first, and a value read more often keeps its rank. A
   write to a key the L1 counts reads of without caching it starts from those
   reads, not from one.
+- **A view of the L1 could, rarely, have its value freed while it was held**,
+  when threads opened and closed views at the same time: two views could share
+  the one mark that kept what they read from being freed, and the first to
+  close let it go. Each view now keeps what it reads until it closes.
 
 ## [4.0.0] - 2026-10-22
 

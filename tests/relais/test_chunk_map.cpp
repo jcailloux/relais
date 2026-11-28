@@ -23,14 +23,20 @@
  *   - after full epoch updates, however many, a thread that retires frees
  *     again within a scan of the announcements and a step;
  *   - a step that a worker of the first group holds back issues no other
- *     membarrier as it tries again.
+ *     membarrier as it tries again;
+ *   - a free ticket is lent to one guard at a time: a pop held while the top
+ *     it read is taken, then given back with another ticket under it, takes
+ *     what is on top then, not the ticket it read under it.
  *
  * Maps are function-local statics: ChunkMap never frees its table (it is meant
  * to be a static singleton), so a static keeps it reachable for leak checkers.
  */
 
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <numeric>
 #include <random>
 #include <thread>
 #include <variant>
@@ -606,4 +612,83 @@ TEST_CASE("epoch - a step that a worker of the first group holds back issues no 
         ++n;
     }
     CHECK(ep.get_current() == held_at + 1);
+}
+
+namespace {
+
+// Holds the first pop of the thread that sets it, between its read of the top
+// of the free tickets and its CAS, until released.
+thread_local bool hold_pop_here = false;
+std::atomic<bool> pop_held{false};
+std::atomic<bool> pop_released{false};
+
+void holdPop() {
+    if (!hold_pop_here) return;
+    hold_pop_here = false;
+    pop_held.store(true);
+    while (!pop_released.load()) std::this_thread::yield();
+}
+
+}  // namespace
+
+// The free tickets are a stack: a pop reads the ticket on top and the one under
+// it, then puts that one on top. A pop held there while the top is taken, the
+// one under it taken (and kept), and the top given back, must take the ticket
+// on top then, and leave on the stack the free tickets only.
+TEST_CASE("epoch - a pop held while its top is taken and given back lends no ticket twice",
+          "[chunkmap][epoch]") {
+    using Epoch = epoch::internal::epoch_s;
+    // A private epoch, whose tickets no other thread takes. Each step runs on a
+    // new thread, whose pocket (the ticket a thread keeps for its next guard)
+    // starts empty: a take pops the stack, a give back fills the pocket first.
+    auto ep = std::make_unique<Epoch>();
+    auto onNewThread = [](auto step) { std::thread(step).join(); };
+
+    pop_held.store(false);
+    pop_released.store(false);
+    Epoch::ticket_pop_pause.store(&holdPop);
+    struct Unhook {
+        ~Unhook() { Epoch::ticket_pop_pause.store(nullptr); }
+    } unhook;
+
+    // A reads ticket 0 on top, 1 under it, and is held.
+    int held_pop_took = -1;
+    std::thread held([&] {
+        hold_pop_here = true;
+        held_pop_took = ep->acquire_ticket();
+    });
+    struct Join {
+        std::thread& t;
+        ~Join() { pop_released.store(true); if (t.joinable()) t.join(); }
+    } join{held};
+    while (!pop_held.load()) std::this_thread::yield();
+
+    // Meanwhile 0 is taken, 1 taken and kept, 2 taken then given back into the
+    // pocket, and 0 given back onto the stack, with 3 under it.
+    int first = -1, kept = -1, pocketed = -1;
+    onNewThread([&] {
+        first = ep->acquire_ticket();
+        kept = ep->acquire_ticket();
+        pocketed = ep->acquire_ticket();
+        ep->release_ticket(pocketed);
+        ep->release_ticket(first);
+    });
+    REQUIRE(first == 0);
+    REQUIRE(kept == 1);
+    REQUIRE(pocketed == 2);
+
+    pop_released.store(true);
+    held.join();
+    CHECK(held_pop_took == 0);
+
+    // What is left on the stack: 3 to the last ticket, each once; neither 1,
+    // lent, nor 2, in a pocket.
+    std::vector<int> left;
+    onNewThread([&] {
+        while (Epoch::free_head_ticket(ep->ticket_free_head.load()) >= 0)
+            left.push_back(ep->acquire_ticket());
+    });
+    std::vector<int> free_tickets(Epoch::max_tickets - 3);
+    std::iota(free_tickets.begin(), free_tickets.end(), 3);
+    CHECK(left == free_tickets);
 }

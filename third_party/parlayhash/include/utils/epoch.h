@@ -29,7 +29,12 @@
 //     caller that retires under a guard does not hold the epoch back while a
 //     list is freed; the allocator gets a block back for each it hands out. A
 //     thread that frees its own lists, not at its next retires, frees them a
-//     slice at a time (see release_retired).
+//     slice at a time (see release_retired);
+//   - readers can announce with tickets (see EpochGuard), one per guard, not
+//     per worker, so that a guard can end on another thread; the top of the
+//     free tickets carries a count of its changes (see ticket_free_head), so a
+//     ticket is lent to one guard at a time: lent to two, the first one's end
+//     would let the epoch advance past the second one's reads.
 
 // ***************************
 // Epoch-based memory reclamation
@@ -190,10 +195,33 @@ struct alignas(64) epoch_s {
 
   static constexpr int max_tickets = 4096;
   epoch_ticket tickets[max_tickets];
-  std::atomic<int> ticket_free_head{0};
+  // The free tickets: a stack linked by ticket_next, whose top packs the top
+  // ticket (low 32 bits, -1 when empty) and a count of the top's changes (high
+  // 32 bits). A pop that read a top which was taken, then given back with
+  // another ticket under it, fails its CAS on the count: on the ticket alone,
+  // it would put the ticket it read under it, now lent, back on top. Starts
+  // with ticket 0 on top, unchanged.
+  std::atomic<uint64_t> ticket_free_head{0};
   std::atomic<int> ticket_high_water{0};  // max ticket index ever acquired + 1
-  int ticket_next[max_tickets];
+  // A free ticket's successor in the stack. A pop reads it while the ticket may
+  // be taken and given back meanwhile, its successor rewritten: that read is
+  // then stale, and the pop's CAS fails.
+  std::atomic<int> ticket_next[max_tickets];
   static inline thread_local int tl_cached_ticket = -1;
+#ifdef RELAIS_BUILDING_TESTS
+  // While set, called by each pop between its read of the top and its CAS.
+  static inline std::atomic<void (*)()> ticket_pop_pause{nullptr};
+#endif
+
+  static constexpr uint64_t pack_free_head(int ticket, uint32_t changes) {
+    return (uint64_t{changes} << 32) | static_cast<uint32_t>(ticket);
+  }
+  static constexpr int free_head_ticket(uint64_t head) {
+    return static_cast<int32_t>(static_cast<uint32_t>(head));
+  }
+  static constexpr uint32_t free_head_changes(uint64_t head) {
+    return static_cast<uint32_t>(head >> 32);
+  }
 
   std::atomic<long> current_epoch;
   // The advancers attached (see attach_advancer), and whether one rests (see
@@ -205,8 +233,9 @@ struct alignas(64) epoch_s {
     announcements(std::vector<announce_slot>(max_num_workers)),
     current_epoch(0),
     epoch_state(0) {
-    for (int i = 0; i < max_tickets - 1; i++) ticket_next[i] = i + 1;
-    ticket_next[max_tickets - 1] = -1;
+    for (int i = 0; i < max_tickets - 1; i++)
+      ticket_next[i].store(i + 1, std::memory_order_relaxed);
+    ticket_next[max_tickets - 1].store(-1, std::memory_order_relaxed);
     init_membarrier();
   }
 
@@ -245,12 +274,19 @@ struct alignas(64) epoch_s {
   int acquire_ticket() {
     int t = tl_cached_ticket;
     if (t >= 0) { tl_cached_ticket = -1; return t; }
-    int head = ticket_free_head.load(std::memory_order_acquire);
-    while (head >= 0) {
+    // The acquire read of the top orders the read of its successor after the
+    // push that put it there; a later push of the same ticket rewrote it, but
+    // also changed the count, and the CAS fails.
+    uint64_t head = ticket_free_head.load(std::memory_order_acquire);
+    while ((t = free_head_ticket(head)) >= 0) {
+      const int next = ticket_next[t].load(std::memory_order_relaxed);
+#ifdef RELAIS_BUILDING_TESTS
+      if (auto pause = ticket_pop_pause.load(std::memory_order_relaxed)) pause();
+#endif
       if (ticket_free_head.compare_exchange_weak(
-              head, ticket_next[head],
+              head, pack_free_head(next, free_head_changes(head) + 1),
               std::memory_order_acq_rel, std::memory_order_acquire))
-        return head;
+        return t;
     }
     std::cerr << "epoch: out of tickets" << std::endl; abort();
   }
@@ -258,10 +294,11 @@ struct alignas(64) epoch_s {
   void release_ticket(int t) {
     tickets[t].epoch.store(-1l, std::memory_order_release);
     if (tl_cached_ticket < 0) { tl_cached_ticket = t; return; }
-    int head = ticket_free_head.load(std::memory_order_relaxed);
-    do { ticket_next[t] = head; }
-    while (!ticket_free_head.compare_exchange_weak(head, t,
-            std::memory_order_release, std::memory_order_relaxed));
+    uint64_t head = ticket_free_head.load(std::memory_order_relaxed);
+    do { ticket_next[t].store(free_head_ticket(head), std::memory_order_relaxed); }
+    while (!ticket_free_head.compare_exchange_weak(
+               head, pack_free_head(t, free_head_changes(head) + 1),
+               std::memory_order_release, std::memory_order_relaxed));
   }
 
   int announce_ticket() {
