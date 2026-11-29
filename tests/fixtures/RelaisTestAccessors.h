@@ -623,6 +623,26 @@ struct TestInternals {
         PauseAdvancer& operator=(const PauseAdvancer&) = delete;
     };
 
+    /// Waits until the maintenance thread holds nothing ready to free: a turn
+    /// of it that started after the call freed its lists first (see
+    /// GDSFPolicy::serveSweeps) and left none ready. Under PauseAdvancer, the
+    /// epoch stays: nothing it retires becomes ready, and it frees nothing
+    /// more until the advancer resumes.
+    static void awaitReadyFreed() {
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        for (;;) {
+            // Two decisions: the turn of the second started after the first,
+            // and so after the call.
+            for (int i = 0; i < 2; ++i) {
+                const uint32_t seen = policy.decisions_.load(std::memory_order_acquire);
+                policy.wake();
+                policy.decisions_.wait(seen, std::memory_order_acquire);
+            }
+            auto exclusion = policy.lockForPass();
+            if (!policy.own_left_.ready) return;
+        }
+    }
+
     /// Holds the sweep exclusion for its scope, as a sweep in progress does:
     /// taken as a forced pass takes it.
     struct HoldSweepExclusion {

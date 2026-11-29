@@ -2058,8 +2058,16 @@ TEST_CASE("GDSF - a forced pass is excluded from a concurrent sweep",
         CHECK(GDSFItemRepo::size() == ids.size());
     }
 
+    // The bytes a pass reads as it ends, compared with the ledger after it:
+    // nothing reads them meanwhile, and no block changes count. A block a
+    // pass retires is in transit until the epoch moves twice past it; ready
+    // then, it counts as cached until it is freed. The epoch stays: nothing
+    // becomes ready, and the maintenance thread, which frees its lists
+    // between decisions, has nothing ready left.
     SECTION("[purge] it reads the cached bytes as it ends") {
         TestInternals::PauseController pause;  // only the pass reads them here
+        TestInternals::PauseAdvancer still;
+        TestInternals::awaitReadyFreed();
         policy.refreshCacheBytes();
         const uint64_t before = TestInternals::budgetCacheBytes();
 
@@ -2072,6 +2080,8 @@ TEST_CASE("GDSF - a forced pass is excluded from a concurrent sweep",
 
     SECTION("[sweep-all] the pass reads the cached bytes as it ends") {
         TestInternals::PauseController pause;  // only the pass reads them here
+        TestInternals::PauseAdvancer still;
+        TestInternals::awaitReadyFreed();
         policy.refreshCacheBytes();
         const uint64_t before = TestInternals::budgetCacheBytes();
 
@@ -2095,7 +2105,8 @@ TEST_CASE("GDSF - a forced pass is excluded from a concurrent sweep",
 //
 // The budget caps the bytes the L1 holds, cache and transit: a store takes
 // room from its thread's share of what is left under the cap, or is refused.
-// The sweeps hold what it caches a headroom below; above that target, a
+// The sweeps hold what it caches a margin below, which follows what the cap
+// must take in and is never less than the headroom; above that target, a
 // write keeps its copy only if its score reaches the threshold.
 
 namespace {
