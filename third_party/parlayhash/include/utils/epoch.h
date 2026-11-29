@@ -40,6 +40,12 @@
 //     use them all up; the tickets come in chunks, one added when guards
 //     have taken them all (see ticket_chunks): a fixed number would abort the
 //     process past as many guards at once;
+//   - the tables of one slot per worker, the announcements and each pool's
+//     retire lists, come in chunks too, one added when a worker's id falls
+//     past them (see worker_slots): upstream's have 1024 slots, which a worker
+//     id passes once more than 1024 threads that touch the epoch are alive at
+//     once; such a worker read and wrote past the table, then a full update
+//     aborted the process;
 //   - the epoch every pool shares is never destroyed (see get_epoch_slow): a
 //     thread that ends after the statics were destroyed gives its tickets
 //     back to it.
@@ -168,7 +174,98 @@ namespace epoch {
 
   inline int worker_id() {return parlay::my_thread_id(); }
   inline int num_workers() {return parlay::num_thread_ids();}
-  constexpr int max_num_workers = 1024;
+
+  // A table of one slot per worker id, in chunks never freed while the table
+  // lives: chunk 0 holds slots 0 to first_slots - 1, built with the table;
+  // chunk k >= 1, as many slots as there are before it, from
+  // first_slots << (k - 1) on, built by the first worker whose id falls in it
+  // (the tickets grow the same way). A slot keeps its address while the table
+  // lives. Worker ids are dense, below num_workers(), and an id goes to the
+  // next thread once its thread ends: the chunks cover the most workers ever
+  // alive at once, and at most twice as many slots.
+  template <typename Slot>
+  struct worker_slots {
+    static constexpr int first_bits = 10;
+    static constexpr size_t first_slots = size_t{1} << first_bits;
+    // Every worker id: parlay's are unsigned ints.
+    static constexpr int max_chunks = 32 - first_bits + 1;
+
+    static constexpr int chunk_of(size_t id) {
+      return id < first_slots ? 0 : std::bit_width(id) - first_bits;
+    }
+    static constexpr size_t chunk_base(int k) {
+      return k == 0 ? 0 : first_slots << (k - 1);
+    }
+    static constexpr size_t chunk_size(int k) {
+      return k == 0 ? first_slots : first_slots << (k - 1);
+    }
+
+    worker_slots() : first_(new Slot[first_slots]) {
+      chunks_[0].store(first_, std::memory_order_relaxed);
+    }
+    ~worker_slots() {
+      for (auto& chunk : chunks_) delete[] chunk.load(std::memory_order_relaxed);
+    }
+    worker_slots(const worker_slots&) = delete;
+    worker_slots& operator=(const worker_slots&) = delete;
+
+    // The slot of worker `id`, its chunk built first if no worker of it came
+    // before: how a worker reaches its own slot. In the first chunk, a
+    // compare more than an index into a vector.
+    Slot& operator[](size_t id) {
+      if (id < first_slots) [[likely]] return first_[id];
+      const int k = chunk_of(id);
+      Slot* chunk = chunks_[k].load(std::memory_order_acquire);
+      if (chunk == nullptr) [[unlikely]] chunk = build(k);
+      return chunk[id - chunk_base(k)];
+    }
+
+    // Slot `id`, or null when its chunk was never built: no worker of it
+    // reached its slot. How a thread reads the slots of others.
+    Slot* find(size_t id) {
+      if (id < first_slots) return &first_[id];
+      const int k = chunk_of(id);
+      Slot* chunk = chunks_[k].load(std::memory_order_acquire);
+      return chunk == nullptr ? nullptr : &chunk[id - chunk_base(k)];
+    }
+
+    // Whether `pred` holds for a slot below `n` among those built, read in
+    // order; stops at the first one.
+    template <typename Pred>
+    bool any(size_t n, Pred pred) {
+      for (int k = 0; k < max_chunks && chunk_base(k) < n; k++) {
+        Slot* chunk = chunks_[k].load(std::memory_order_acquire);
+        if (chunk == nullptr) continue;
+        const size_t m = std::min(chunk_size(k), n - chunk_base(k));
+        for (size_t i = 0; i < m; i++)
+          if (pred(chunk[i])) return true;
+      }
+      return false;
+    }
+
+    // Calls f on each slot below `n` among those built.
+    template <typename F>
+    void for_each(size_t n, F f) {
+      any(n, [&](Slot& s) { f(s); return false; });
+    }
+
+   private:
+    // One worker builds a chunk; another that waited takes it. Aborts out of
+    // memory. Out of line: once per chunk.
+    [[gnu::noinline]] Slot* build(int k) {
+      std::lock_guard<std::mutex> lock(growth_);
+      Slot* chunk = chunks_[k].load(std::memory_order_relaxed);
+      if (chunk != nullptr) return chunk;
+      chunk = new (std::nothrow) Slot[chunk_size(k)];
+      if (chunk == nullptr) { std::cerr << "epoch: out of worker slots" << std::endl; abort(); }
+      chunks_[k].store(chunk, std::memory_order_release);
+      return chunk;
+    }
+
+    Slot* const first_;
+    std::atomic<Slot*> chunks_[max_chunks] = {};
+    std::mutex growth_;
+  };
 
     inline void epoch_barrier() {
     #ifdef __linux__
@@ -198,7 +295,7 @@ struct alignas(64) epoch_s {
     announce_slot() : last(-1l), retired(0) {}
   };
 
-  std::vector<announce_slot> announcements;
+  worker_slots<announce_slot> announcements;
 
   // A reader's mark, one per guard (see EpochGuard): the epoch it announces,
   // -1 when inactive. Its address stays while the epoch lives: the guard
@@ -311,7 +408,6 @@ struct alignas(64) epoch_s {
   std::atomic<bool> resting{false};
   std::atomic<void (*)()> wake_advancer{nullptr};
   epoch_s() :
-    announcements(std::vector<announce_slot>(max_num_workers)),
     current_epoch(0),
     epoch_state(0) {
     add_ticket_chunk();  // tickets 0 to first_tickets - 1, linked in order
@@ -338,14 +434,14 @@ struct alignas(64) epoch_s {
 
   int announce() {
     size_t id = worker_id();
-    assert(id < max_num_workers);
+    announce_slot& slot = announcements[id];
     while (true) {
       long current_e = get_current();
 #ifdef __linux__
-      announcements[id].last.store(current_e, std::memory_order_relaxed);
+      slot.last.store(current_e, std::memory_order_relaxed);
 #else
       long tmp = current_e;
-      announcements[id].last.exchange(tmp, std::memory_order_seq_cst);
+      slot.last.exchange(tmp, std::memory_order_seq_cst);
 #endif
       if (get_current() == current_e) return id;
     }
@@ -554,12 +650,19 @@ struct alignas(64) epoch_s {
   // The blocks every worker retired so far. Never goes back: a slot is never
   // reset, a worker id taken again counts on.
   unsigned long retires() {
-    int workers = num_workers();
-    if (workers > max_num_workers) workers = max_num_workers;
     unsigned long sum = 0;
-    for (int i = 0; i < workers; i++)
-      sum += announcements[i].retired.load(std::memory_order_relaxed);
+    announcements.for_each(num_workers(), [&](announce_slot& s) {
+      sum += s.retired.load(std::memory_order_relaxed);
+    });
     return sum;
+  }
+
+  // Whether worker slot `s` announces an epoch before e: it holds the advance
+  // from e back. A slot whose chunk was never built announces nothing: a
+  // worker builds it before it announces, so a scan whose barrier came after
+  // the announcement sees both.
+  static bool holds_back(announce_slot& s, long e) {
+    return s.last != -1l && s.last < e;
   }
 
   // top 16 bits are used for the process id, and the bottom 48 for
@@ -622,9 +725,11 @@ struct alignas(64) epoch_s {
       return epoch_state.load();
     }
     size_t j;
-    for (j = i ; j < i + num_steps && j < workers; j++)
-      if ((announcements[j].last != -1l) && announcements[j].last < current_e)
+    for (j = i ; j < i + num_steps && j < workers; j++) {
+      announce_slot* s = announcements.find(j);
+      if (s != nullptr && holds_back(*s, (long) current_e))
 	return current_state;
+    }
     state new_state = (j << 48 | current_e);
     if (epoch_state.compare_exchange_strong(current_state, new_state))
       return new_state;
@@ -642,14 +747,8 @@ struct alignas(64) epoch_s {
     int workers;
     do {
       workers = num_workers();
-      if (workers > max_num_workers) {
-	std::cerr << "number of threads: " << workers
-		  << ", greater than max_num_threads: " << max_num_workers << std::endl;
-	abort();
-      }
-      for (int i=0; i < workers; i++)
-	if ((announcements[i].last != -1l) && announcements[i].last < current_e)
-	  return false;
+      if (announcements.any(workers, [&](announce_slot& s) { return holds_back(s, current_e); }))
+	return false;
     } while (num_workers() != workers); // this is unlikely to loop
 
     if (ticket_holds_back(current_e)) return false;
@@ -722,7 +821,7 @@ private:
     old_current() : epoch(0), retire_count(0), e_state(0) {}
   };
 
-  std::vector<old_current> pools;
+  worker_slots<old_current> pools;
 
   // Set once, before the pool's first allocation, to constant data: a
   // relaxed load sees either nothing or the whole of it.
@@ -900,13 +999,7 @@ private:
   // 1.5 M blocks a second.
   static constexpr long fallback_retires = 16384;
 
-  memory_pool() {
-    long workers = max_num_workers;
-    pools = std::vector<old_current>(workers);
-    for (int i = 0; i < workers; i++) {
-      pools[i].retire_count = 0;
-    }
-  }
+  memory_pool() = default;
 
   memory_pool(const memory_pool&) = delete;
   ~memory_pool() { clear(); }
@@ -986,13 +1079,13 @@ private:
   // at a quiescent point when noone is reading any retired items.
   void clear() {
     get_epoch().update_epoch();
-    for (int i=0; i < num_workers(); i++) {
-      release_transit(pools[i].old_transit);
-      clear_list(pools[i].old);
-      release_transit(pools[i].current_transit);
-      clear_list(pools[i].current);
-      clear_list(pools[i].ready);
-    }
+    pools.for_each(num_workers(), [&](old_current& pid) {
+      release_transit(pid.old_transit);
+      clear_list(pid.old);
+      release_transit(pid.current_transit);
+      clear_list(pid.current);
+      clear_list(pid.ready);
+    });
   }
 
   // Force a GC cycle for this worker's pool.

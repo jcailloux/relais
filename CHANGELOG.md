@@ -248,6 +248,10 @@
   a round trip to the database. Views no longer have a fixed limit: the marks
   they take are added as needed and kept, 64 bytes each: 4096, or at most
   twice as many as views were ever held at once.
+- **A process with more than 1024 threads alive at once that used the L1 read
+  and wrote out of bounds, then aborted** (`number of threads: …, greater than
+  max_num_threads: 1024`). The tables relais keeps per thread, for what
+  the L1 lets go of, now grow as more threads are alive at once, and are kept.
 - **ThreadSanitizer could report a data race in relais** as threads ended
   while others started: a thread that took the number another one gave back,
   the one the L1 tells its threads apart by, read what that thread wrote with

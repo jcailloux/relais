@@ -24,6 +24,14 @@
  *     again within a scan of the announcements and a step;
  *   - a step that a worker of the first group holds back issues no other
  *     membarrier as it tries again;
+ *   - the epoch's tables of one slot per worker come in chunks, each built
+ *     once, when a worker's id first reaches it, also by workers that reach
+ *     it at once; a slot keeps its address as chunks are added, and a scan
+ *     reads the slots of the chunks built, below its bound;
+ *   - with more workers alive at once than the first chunk has slots, each
+ *     writes and retires on slots of its own: the one past them holds back a
+ *     full update and the steps while it reads, its retires count, it frees
+ *     what it retired, and the pool's end frees what it left;
  *   - a free ticket is lent to one guard at a time: a pop held while the top
  *     it read is taken, then given back with another ticket under it, takes
  *     what is on top then, not the ticket it read under it;
@@ -49,6 +57,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -628,6 +638,223 @@ TEST_CASE("epoch - a step that a worker of the first group holds back issues no 
         ++n;
     }
     CHECK(ep.get_current() == held_at + 1);
+}
+
+// The epoch's tables of one slot per worker, the announcements and each
+// pool's retire lists, come in chunks: f slots, then f, 2f, 4f... A chunk is
+// built when a worker's id first reaches it, and a slot never moves after.
+TEST_CASE("epoch - worker slots come in chunks, built as ids reach them, each slot at a fixed address",
+          "[chunkmap][epoch]") {
+    struct Slot {
+        long value = 0;
+    };
+    using Slots = epoch::internal::worker_slots<Slot>;
+    constexpr size_t f = Slots::first_slots;
+    static_assert(Slots::chunk_of(f - 1) == 0 && Slots::chunk_of(f) == 1);
+    static_assert(Slots::chunk_of(2 * f - 1) == 1 && Slots::chunk_of(2 * f) == 2);
+    static_assert(Slots::chunk_base(3) == 4 * f && Slots::chunk_size(3) == 4 * f);
+    static_assert(Slots::chunk_of(~0u) == Slots::max_chunks - 1);  // every worker id
+
+    SECTION("one worker after another") {
+        Slots slots;
+        // The first chunk exists from the start; the others hold no slot yet.
+        CHECK(slots.find(f - 1) != nullptr);
+        CHECK(slots.find(f) == nullptr);
+        CHECK(slots.find(4 * f) == nullptr);
+
+        // Slot 3f + 5 builds chunk 2, slots 2f to 4f - 1, and no other.
+        Slot& slot = slots[3 * f + 5];
+        slot.value = 7;
+        CHECK(slots.find(2 * f) != nullptr);
+        CHECK(slots.find(f) == nullptr);
+        CHECK(slots.find(4 * f) == nullptr);
+
+        // Chunks built later leave it where it was.
+        slots[f + 1].value = 3;
+        slots[4 * f].value = 11;
+        CHECK(&slots[3 * f + 5] == &slot);
+        CHECK(slots.find(3 * f + 5) == &slot);
+        CHECK(slot.value == 7);
+
+        // A scan reads the slots of the chunks built, below its bound, in order.
+        std::vector<long> read;
+        slots.for_each(8 * f, [&](Slot& s) { if (s.value != 0) read.push_back(s.value); });
+        CHECK(read == std::vector<long>{3, 7, 11});
+        read.clear();
+        slots.for_each(3 * f + 5, [&](Slot& s) { if (s.value != 0) read.push_back(s.value); });
+        CHECK(read == std::vector<long>{3});
+        CHECK(slots.any(8 * f, [](Slot& s) { return s.value == 7; }));
+        CHECK_FALSE(slots.any(3 * f + 5, [](Slot& s) { return s.value == 7; }));
+    }
+
+    SECTION("workers that reach a new chunk at once") {
+        // Each takes its slot in chunk 1 as the others do: one chunk is built,
+        // which holds all their slots.
+        Slots slots;
+        constexpr int kWorkers = 8;
+        std::vector<Slot*> taken(kWorkers);
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        for (int i = 0; i < kWorkers; ++i)
+            workers.emplace_back([&, i] {
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                taken[i] = &slots[f + static_cast<size_t>(i)];
+                taken[i]->value = i + 1;
+            });
+        while (ready.load() < kWorkers) std::this_thread::yield();
+        go.store(true);
+        for (auto& w : workers) w.join();
+        bool same_chunk = true;
+        for (int i = 0; i < kWorkers; ++i)
+            same_chunk = same_chunk && slots.find(f + static_cast<size_t>(i)) == taken[i]
+                         && taken[i]->value == i + 1;
+        CHECK(same_chunk);
+    }
+}
+
+namespace {
+
+/// Counts its destructions, on any thread.
+struct FreedAnywhere {
+    static inline std::atomic<long> count{0};
+    ~FreedAnywhere() { count.fetch_add(1, std::memory_order_relaxed); }
+};
+
+/// Waits until `flag` reaches `value`, 30 s at most.
+bool reaches(const std::atomic<int>& flag, int value) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (flag.load() < value)
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        else std::this_thread::yield();
+    return true;
+}
+
+}  // namespace
+
+// Worker ids are dense among the threads alive: with more threads alive at
+// once than the first chunk has slots, the highest id falls past it. Each of
+// these threads writes a key twice (the second write retires the first
+// copy); the one with the highest id then retires into a pool, reads, and
+// frees what it retired. Its slots must be its own, read by every scan:
+// while it reads, it holds back a full update and the steps; its retires
+// count; the pool's end frees what it left.
+TEST_CASE("epoch - more workers alive at once than the first chunk has slots each have their own",
+          "[chunkmap][epoch]") {
+    using Slots = epoch::internal::worker_slots<epoch::internal::epoch_s::announce_slot>;
+    auto& ep = epoch::internal::get_epoch();
+    REQUIRE_FALSE(ep.has_advancer());
+    static Map map;
+    auto pool = std::make_unique<epoch::memory_pool<FreedAnywhere>>();
+    const long freed_at_start = FreedAnywhere::count.load();
+
+    constexpr int kThreads = static_cast<int>(Slots::first_slots) + 76;
+    std::barrier written(kThreads + 1);
+    std::atomic<unsigned> highest{0};
+    std::atomic<int> step{0};  // main -> the highest worker
+    std::atomic<int> at{0};    // the highest worker -> main
+    static constexpr int kEnd = 5;
+    epoch::retired_left left_after_free{true, true};
+    long freed_by_worker = -1;
+    auto retire = [&] { pool->Retire(pool->New()); };
+
+    // Each thread ends when its flag is set. They end highest id first: their
+    // ids go back to the free ones in the reverse of the order they were
+    // handed out, and the next threads take the lowest first, as in the other
+    // tests (a reader of the first group of slots).
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    std::vector<unsigned> ids(kThreads);
+    std::vector<std::atomic<bool>> may_end(kThreads);
+    auto end = [&](int i) {
+        may_end[i].store(true);
+        may_end[i].notify_one();
+        threads[i].join();
+    };
+    struct Release {
+        std::atomic<int>& step;
+        std::vector<std::thread>& threads;
+        decltype(end)& end_thread;
+        ~Release() {
+            step.store(kEnd);
+            for (size_t i = 0; i < threads.size(); ++i)
+                if (threads[i].joinable()) end_thread(static_cast<int>(i));
+        }
+    } release{step, threads, end};
+    for (int i = 0; i < kThreads; ++i)
+        threads.emplace_back([&, i] {
+            const unsigned id = parlay::my_thread_id();
+            ids[i] = id;
+            unsigned h = highest.load();
+            while (id > h && !highest.compare_exchange_weak(h, id)) {}
+            for (int w = 0; w < 2; ++w) map.upsert(i, i);
+            written.arrive_and_wait();
+            if (id == highest.load()) {
+                static_cast<void>(reaches(step, 1));
+                for (int r = 0; r < 3; ++r) retire();
+                at.store(1);
+                static_cast<void>(reaches(step, 2));
+                epoch::with_epoch([&] {
+                    at.store(2);
+                    static_cast<void>(reaches(step, 3));
+                });
+                at.store(3);
+                static_cast<void>(reaches(step, 4));
+                const long before = FreedAnywhere::count.load();
+                left_after_free = pool->release_retired(16);
+                freed_by_worker = FreedAnywhere::count.load() - before;
+                for (int r = 0; r < 2; ++r) retire();
+                at.store(4);
+            }
+            may_end[i].wait(false);
+        });
+    written.arrive_and_wait();
+    REQUIRE(highest.load() >= Slots::first_slots);
+    CHECK(map.size() == static_cast<size_t>(kThreads));
+
+    // Its retires count.
+    const unsigned long retires_before = ep.retires();
+    step.store(1);
+    REQUIRE(reaches(at, 1));
+    CHECK(ep.retires() - retires_before == 3u);
+
+    // While it reads, the epoch moves once past what it announced, no more:
+    // by a full update, and by the steps.
+    step.store(2);
+    REQUIRE(reaches(at, 2));
+    REQUIRE(ep.update_epoch());
+    const long held_at = ep.get_current();
+    CHECK_FALSE(ep.update_epoch());
+    auto state = ep.epoch_state.load();
+    for (int s = 0; s < 10'000; ++s) state = ep.update_epoch_steps(state, 8);
+    CHECK(ep.get_current() == held_at);
+
+    // Once it left, both move it again.
+    step.store(3);
+    REQUIRE(reaches(at, 3));
+    CHECK(ep.update_epoch());
+    const long moved_at = ep.get_current();
+    state = ep.epoch_state.load();
+    for (int s = 0; s < 10'000 && ep.get_current() == moved_at; ++s)
+        state = ep.update_epoch_steps(state, 8);
+    CHECK(ep.get_current() == moved_at + 1);
+
+    // The epoch moved past its retires more than twice: it frees them all.
+    step.store(4);
+    REQUIRE(reaches(at, 4));
+    CHECK(freed_by_worker == 3);
+    CHECK_FALSE(left_after_free.ready);
+    CHECK_FALSE(left_after_free.waiting);
+    CHECK(ep.retires() - retires_before == 5u);
+
+    // The pool's end frees what it retired after.
+    std::vector<int> by_id(kThreads);
+    std::iota(by_id.begin(), by_id.end(), 0);
+    std::sort(by_id.begin(), by_id.end(), [&](int a, int b) { return ids[a] > ids[b]; });
+    for (const int i : by_id) end(i);
+    pool.reset();
+    CHECK(FreedAnywhere::count.load() - freed_at_start == 5);
 }
 
 namespace {
