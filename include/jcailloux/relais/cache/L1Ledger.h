@@ -211,6 +211,7 @@ public:
         uint64_t room = 0;     // cap − capped, 0 at or past the cap
         uint64_t even = 0;     // the equal part of each thread
         uint64_t reserve = 0;  // set aside for the threads it gave no share
+        uint64_t asked = 0;    // stored and refused since the previous share
     };
 
     /// read(), and the room left under `cap` shared out between the threads.
@@ -257,6 +258,7 @@ public:
         s.room = capped < 0 ? cap
                : static_cast<uint64_t>(capped) < cap ? cap - static_cast<uint64_t>(capped)
                : 0;
+        s.asked = asked_all;
         s.reserve = s.room / 8;
         const uint64_t shared = s.room - s.reserve;
         const auto n = static_cast<uint64_t>(lines.size());

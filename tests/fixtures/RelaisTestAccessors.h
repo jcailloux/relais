@@ -543,6 +543,34 @@ struct TestInternals {
         policy.sweep_seconds_ = sweep_seconds;
     }
 
+    /// Measures as the maintenance thread does at each decision, at `now`
+    /// (GDSFPolicy::measureLocked): the bytes read, the room shared out, the
+    /// rates, the margin and the sweeps' target. The caller holds the sweep
+    /// exclusion (HoldSweepExclusion), without which the thread measures at
+    /// its own times.
+    static void measureAt(std::chrono::steady_clock::time_point now) {
+        jcailloux::relais::cache::GDSFPolicy::instance().measureLocked(now);
+    }
+
+    /// The margin the sweeps keep under the cap (detail::Margin), as the last
+    /// measure set it. Under the sweep exclusion (HoldSweepExclusion).
+    static uint64_t sweepMargin() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().margin_.bytes();
+    }
+
+    /// Sets the time a sweep takes, as the sweeps measure it (see
+    /// detail::Margin::unseen). Under the sweep exclusion
+    /// (HoldSweepExclusion).
+    static void setSweepSeconds(double seconds) {
+        jcailloux::relais::cache::GDSFPolicy::instance().sweep_seconds_ = seconds;
+    }
+
+    /// The maintenance thread's decisions since it started.
+    static uint32_t decisionCount() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().decisions_.load(
+            std::memory_order_acquire);
+    }
+
     /// Whether the budget's sweeps are paused (GDSFPolicy::kStallFraction).
     static bool pressureStalled() {
         auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();

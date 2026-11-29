@@ -96,8 +96,11 @@
   writes replaced while a reader held a view for long. At the cap, a value
   read from the database is returned without being cached, and a write's row
   is not kept in L1, its previous copy evicted. The sweeps keep the cache a
-  headroom under the budget, 3 % by default (`GDSFConfig::headroom`): **for
-  the same budget, the cache holds a little less**. Above that level, a write
+  margin under the budget: `GDSFConfig::headroom`, 3 % by default, and more
+  while values come in fast, as much as comes in before a sweep evicts as
+  much, and as the L1 let go of but has not freed yet: **for the same budget,
+  the cache holds a little less**, and less still under a heavy load of reads
+  that miss or of writes. Above that level, a write
   keeps its row only if its score would keep it through the next sweep, as a
   value read from the database. The values served without being cached, until
   they are freed, and the growth of the L1 table are not bounded by it.

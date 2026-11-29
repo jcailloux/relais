@@ -2143,6 +2143,17 @@ TEST_CASE("GDSF - the sweeps hold the cache a headroom below the cap",
         CHECK(sweepTarget(0, 0.03f) == 0);
     }
 
+    SECTION("[headroom] less the margin when it is more than the headroom, half the budget at most") {
+        CHECK(sweepTarget(1000000, 0.03f, 0) == 970000);
+        CHECK(sweepTarget(1000000, 0.03f, 30000) == 970000);
+        CHECK(sweepTarget(1000000, 0.03f, 45000) == 955000);
+        CHECK(sweepTarget(1000000, 0.0f, 45000) == 955000);
+        CHECK(sweepTarget(1000000, 0.0f, 0) == 1000000);
+        CHECK(sweepTarget(1000000, 0.0f, 700000) == 500000);
+        CHECK(sweepTarget(1000000, 0.0f, UINT64_MAX) == 500000);
+        CHECK(sweepTarget(0, 0.0f, 45000) == 0);
+    }
+
     SECTION("[headroom] above the target, under the cap: the sweeps evict down to the target") {
         auto& policy = GDSFPolicy::instance();
         resetAllTestRepos();
@@ -2173,6 +2184,175 @@ TEST_CASE("GDSF - the sweeps hold the cache a headroom below the cap",
         CHECK(GDSFItemRepo::size() < static_cast<size_t>(kEntries));
 
         resetAllTestRepos();
+    }
+}
+
+TEST_CASE("GDSF - the sweeps' margin follows what the cap must take in",
+          "[gdsf][budget][margin]")
+{
+    using jcailloux::relais::cache::detail::sweepTarget;
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+    // The margin a section leaves stays until a reset.
+    struct ResetAfter {
+        ~ResetAfter() { TestInternals::resetGDSF(); }
+    } reset_after;
+
+    constexpr size_t kBudget = size_t{64} << 20;  // 1/64: 1 MiB
+    constexpr uint64_t kMiB = uint64_t{1} << 20;
+    constexpr uint64_t kAsk = uint64_t{64} << 10;  // per 10 ms: 6.4 MiB/s
+    auto near = [](uint64_t a, uint64_t b) { return (a > b ? a - b : b - a) <= 64; };
+    // Bytes held in transit, as a sweep's evictions until the epoch frees
+    // them.
+    struct InTransit {
+        int64_t bytes;
+        explicit InTransit(uint64_t b) : bytes(static_cast<int64_t>(b)) {
+            L1Ledger::add(bytes);
+            L1Ledger::addTransit(bytes);
+        }
+        ~InTransit() {
+            L1Ledger::addTransit(-bytes);
+            L1Ledger::add(-bytes);
+        }
+    };
+
+    policy.configure({.max_memory = kBudget, .headroom = 0.0f});
+    TestInternals::resetGDSF();
+    // The budget, less what the reset's measure found waiting to be freed.
+    REQUIRE(policy.sweepTarget() > kBudget - kMiB);
+
+    // Measures far ahead of the maintenance thread's own, then long after:
+    // the margin comes down to what waits to be freed now (what this process
+    // holds in transit), the rates to 0. Returns what waits so. Under the
+    // sweep exclusion.
+    auto settle = [&](Clock::time_point& t) {
+        t = Clock::now() + 1h;
+        TestInternals::measureAt(t);
+        t += 10h;
+        TestInternals::measureAt(t);
+        return policy.cappedBytes() - TestInternals::budgetCacheBytes();
+    };
+
+    SECTION("[margin] up at once to the stores' demand and the evictions not freed yet, down by half a second") {
+        TestInternals::HoldSweepExclusion hold;
+        Clock::time_point t;
+        const uint64_t p0 = settle(t);
+        REQUIRE(p0 < kMiB);
+        REQUIRE(TestInternals::sweepMargin() == p0);
+        REQUIRE(policy.sweepTarget() == kBudget - p0);
+        // Far below the target, nothing coming: the next decision in 100 ms.
+        REQUIRE(TestInternals::budgetCacheBytes() < kBudget / 2);
+        TestInternals::setSweepSeconds(0.0);
+
+        // A store asks for room and the cache grows no larger, as a write
+        // that replaces a copy: 6.4 MiB/s, 640 KiB over the 100 ms to the
+        // next decision.
+        REQUIRE(policy.takeRoom(kAsk));
+        TestInternals::measureAt(t += 10ms);
+        const uint64_t coming = kAsk * 10;
+        CHECK(near(TestInternals::sweepMargin(), p0 + coming));
+        CHECK(policy.sweepTarget() == kBudget - TestInternals::sweepMargin());
+
+        // What a share in between reads counts at the next measure.
+        REQUIRE(policy.takeRoom(kAsk));
+        policy.refreshCacheBytes();
+        TestInternals::measureAt(t += 10ms);
+        CHECK(near(TestInternals::sweepMargin(), p0 + coming));
+
+        // A sweep takes 50 ms: what comes in waits for it too, 150 ms.
+        TestInternals::setSweepSeconds(0.05);
+        REQUIRE(policy.takeRoom(kAsk));
+        TestInternals::measureAt(t += 10ms);
+        CHECK(near(TestInternals::sweepMargin(), p0 + kAsk * 15));
+        // No longer than 1/64 of the target takes to come in.
+        TestInternals::setSweepSeconds(10.0);
+        const uint64_t sixty_fourth = policy.sweepTarget() / 64;
+        REQUIRE(policy.takeRoom(kAsk));
+        TestInternals::measureAt(t += 10ms);
+        CHECK(near(TestInternals::sweepMargin(), p0 + sixty_fourth));
+        TestInternals::setSweepSeconds(0.0);
+
+        // A sweep's evictions, which the epoch has not freed: the margin
+        // rises to them at once. No store since: nothing comes.
+        {
+            InTransit evicted(2 * kMiB);
+            TestInternals::measureAt(t += 10ms);
+            CHECK(TestInternals::sweepMargin() == p0 + 2 * kMiB);
+            CHECK(policy.sweepTarget() == kBudget - p0 - 2 * kMiB);
+        }
+        // Freed: down by half the excess per second.
+        TestInternals::measureAt(t += 1s);
+        CHECK(TestInternals::sweepMargin() == p0 + kMiB);
+        TestInternals::measureAt(t += 1s);
+        CHECK(TestInternals::sweepMargin() == p0 + kMiB / 2);
+        CHECK(policy.sweepTarget() == kBudget - p0 - kMiB / 2);
+    }
+
+    SECTION("[margin] never below the headroom; a reset starts it over from it") {
+        policy.configure({.max_memory = kBudget, .headroom = 0.25f});
+        {
+            TestInternals::HoldSweepExclusion hold;
+            Clock::time_point t;
+            REQUIRE(settle(t) < kMiB);
+            CHECK(policy.sweepTarget() == sweepTarget(kBudget, 0.25f));
+            InTransit evicted(kBudget / 2 - kMiB);  // past the 16 MiB headroom
+            TestInternals::measureAt(t += 10ms);
+            CHECK(TestInternals::sweepMargin() > kBudget / 4);
+            CHECK(policy.sweepTarget() == kBudget - TestInternals::sweepMargin());
+        }
+        TestInternals::resetGDSF();
+        CHECK(policy.sweepTarget() == sweepTarget(kBudget, 0.25f));
+    }
+
+    SECTION("[margin] half the budget at most; a new configuration keeps it") {
+        Clock::time_point t;
+        {
+            TestInternals::HoldSweepExclusion hold;
+            REQUIRE(settle(t) < kMiB);
+        }
+        InTransit evicted(kBudget);
+        {
+            TestInternals::HoldSweepExclusion hold;
+            TestInternals::measureAt(t += 10ms);
+            CHECK(TestInternals::sweepMargin() >= kBudget);
+            CHECK(policy.sweepTarget() == kBudget / 2);
+        }
+        // What the cap must take in has not changed.
+        policy.configure({.max_memory = kBudget, .headroom = 0.0f});
+        CHECK(policy.sweepTarget() == kBudget / 2);
+    }
+
+    SECTION("[margin] held while a test holds the decisions") {
+        Clock::time_point t;
+        uint64_t held_margin;
+        {
+            TestInternals::HoldSweepExclusion hold;
+            REQUIRE(settle(t) < kMiB);
+            held_margin = TestInternals::sweepMargin();
+        }
+        TestInternals::PauseController pause;
+        TestInternals::HoldSweepExclusion hold;
+        InTransit evicted(2 * kMiB);
+        TestInternals::measureAt(t += 10ms);
+        CHECK(TestInternals::sweepMargin() == held_margin);
+        CHECK(policy.sweepTarget() == kBudget - held_margin);
+    }
+
+    SECTION("[margin] the decisions come as often as the stores ask for room") {
+        // Far below the target, and nothing comes into the cache: a decision
+        // every 100 ms. Stores that ask for room and give it back, as copies
+        // refused for their score, at gigabytes per second: one every 1 ms.
+        const uint32_t before = TestInternals::decisionCount();
+        const auto until = Clock::now() + 200ms;
+        while (Clock::now() < until) {
+            if (policy.takeRoom(kAsk)) policy.giveBackRoom(kAsk);
+        }
+        CHECK(TestInternals::decisionCount() - before > 40);
     }
 }
 

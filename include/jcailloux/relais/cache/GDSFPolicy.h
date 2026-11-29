@@ -55,9 +55,11 @@ struct GDSFConfig {
     float histogram_alpha = 0.3f;            // EMA smoothing for histogram merges
     size_t max_memory = 0;                   // L1 memory budget in bytes (0 = from env / unlimited)
     long chunk_count = 8;                    // number of chunks for all ChunkMaps (uniform)
-    // The part of the budget the sweeps keep free: they evict down to
-    // max_memory × (1 − headroom); the stores fill the rest, up to the cap
-    // (see GDSFPolicy::takeRoom). Clamped to [0, 0.5].
+    // The least part of the budget the sweeps keep free: they evict down to
+    // max_memory less a margin, which follows what the cap must take in (see
+    // detail::Margin), and is never below max_memory × headroom; the stores
+    // fill the rest, up to the cap (see GDSFPolicy::takeRoom). Clamped to
+    // [0, 0.5], as the margin is.
     float headroom = 0.03f;
 };
 
@@ -301,12 +303,21 @@ struct RepoRegistryEntry {
     return budget - static_cast<size_t>(std::round(static_cast<double>(budget) * static_cast<double>(h)));
 }
 
+/// The same, less `margin` bytes when they are more than the headroom (see
+/// Margin), half the budget at most.
+[[nodiscard]] inline size_t sweepTarget(size_t budget, float headroom, uint64_t margin) noexcept {
+    const size_t floor = sweepTarget(budget, headroom);
+    return std::min(floor, budget - static_cast<size_t>(std::min<uint64_t>(margin, budget / 2)));
+}
+
 /// How long the maintenance thread waits when no sweep is due: 100 ms, and
 /// 10 ms once the bytes the L1 caches reach 90 % of the sweeps' target, so
 /// that the pressure is seen soon after it comes. Shorter while bytes come in
 /// fast: no longer than 1/kDecisionInflowFraction of the target takes to come
 /// in at `inflow` bytes per second, so that so much at most comes in unseen,
-/// and 1 ms at least. A decision costs a few microseconds.
+/// and 1 ms at least. The maintenance thread passes the faster of what enters
+/// the cache and what the stores ask for under the cap (the room is shared
+/// out at each decision). A decision costs a few microseconds.
 inline constexpr uint64_t kDecisionInflowFraction = 64;
 [[nodiscard]] inline std::chrono::nanoseconds decisionWait(uint64_t cached, size_t target,
                                                            double inflow) noexcept {
@@ -354,8 +365,17 @@ struct InflowMeter {
     /// the sweeps evicted since the previous measure.
     void measure(int64_t cached, uint64_t evicted,
                  std::chrono::steady_clock::time_point now) noexcept {
+        const int64_t came = cached - last_cached_ + static_cast<int64_t>(evicted);
+        last_cached_ = cached;
+        add(came, now);
+    }
+
+    /// A measure at `now` of `bytes` that came in since the previous one,
+    /// counted by the caller: what the stores asked for under the cap (see
+    /// GDSFPolicy::demand_). The first measure starts the first window.
+    void add(int64_t bytes, std::chrono::steady_clock::time_point now) noexcept {
         if (started_) {
-            bytes_ += cached - last_cached_ + static_cast<int64_t>(evicted);
+            bytes_ += bytes;
             window_ += now - last_at_;
             if (window_ >= kWindow) {
                 const double seconds = std::chrono::duration<double>(window_).count();
@@ -365,7 +385,6 @@ struct InflowMeter {
             }
         }
         started_ = true;
-        last_cached_ = cached;
         last_at_ = now;
     }
 
@@ -376,6 +395,75 @@ private:
     int64_t bytes_ = 0;                        // came in, over the open window
     std::chrono::steady_clock::duration window_{};
     double rate_ = 0.0;
+};
+
+/// The part of the budget the sweeps keep free under the cap, in bytes: what
+/// the cap must take in that the sweeps cannot evict. Two parts, both read
+/// at each measure:
+///   - the bytes the L1 holds in transit and did not serve: what a sweep
+///     evicted and the epoch has not freed yet. Held until freed, and no
+///     sweep makes room by evicting them again;
+///   - what comes in before a sweep evicts as much: `rate` bytes per
+///     second, the faster of what enters the cache and what the stores ask
+///     for under the cap, over the wait to the next decision and the time a
+///     sweep takes (see unseen). The room is shared out at each decision: a
+///     store takes from it until the next one.
+/// It rises to what they need at once, and falls back toward it by half
+/// every kHalfLife: the room a burst took is given back to the cache over
+/// seconds, and a burst that comes back soon finds it. The sweeps' target is
+/// the budget less this margin, or less the headroom when more (see
+/// sweepTarget): the headroom covers what no rate shows, a sweep that
+/// evicts more or less than it aimed at, as one chunk's threshold does.
+struct Margin {
+    static constexpr std::chrono::milliseconds kHalfLife{1000};
+
+    /// How long what comes in waits before a sweep evicts as much: the wait
+    /// to the next decision, `wait`, and the time a sweep takes, `sweep`
+    /// seconds, as long as 1/kDecisionInflowFraction of `target` takes to
+    /// come in at `rate` bytes per second at most, as the decisions' wait
+    /// (see decisionWait), and no shorter than `wait`. Past that bound, a
+    /// sweep that takes longer runs behind what comes in: a larger margin
+    /// would have it evict more, and take longer still.
+    [[nodiscard]] static std::chrono::nanoseconds unseen(std::chrono::nanoseconds wait, double sweep,
+                                                         size_t target, double rate) noexcept {
+        using namespace std::chrono;
+        double seconds = duration<double>(wait).count() + (sweep > 0.0 ? sweep : 0.0);
+        if (rate > 0.0) {
+            seconds = std::min(seconds, static_cast<double>(target / kDecisionInflowFraction) / rate);
+        }
+        return std::max(wait, duration_cast<nanoseconds>(duration<double>(seconds)));
+    }
+
+    /// What the two parts need now.
+    [[nodiscard]] static uint64_t needed(uint64_t pending, double rate,
+                                         std::chrono::nanoseconds unseen) noexcept {
+        const double coming = rate > 0.0
+            ? std::min(rate * std::chrono::duration<double>(unseen).count(), 1e18) : 0.0;
+        const auto c = static_cast<uint64_t>(coming);
+        return pending > UINT64_MAX - c ? UINT64_MAX : pending + c;
+    }
+
+    /// The margin after a measure at `now` that needs `need` bytes.
+    uint64_t follow(uint64_t need, std::chrono::steady_clock::time_point now) noexcept {
+        if (need >= bytes_ || !started_) {
+            bytes_ = need;
+        } else if (now > at_) {
+            const double halves = std::chrono::duration<double>(now - at_)
+                                / std::chrono::duration<double>(kHalfLife);
+            const double kept = static_cast<double>(bytes_ - need) * std::exp2(-halves);
+            bytes_ = need + static_cast<uint64_t>(kept);
+        }
+        started_ = true;
+        at_ = now;
+        return bytes_;
+    }
+
+    [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
+
+private:
+    bool started_ = false;
+    uint64_t bytes_ = 0;
+    std::chrono::steady_clock::time_point at_{};
 };
 
 }  // namespace detail
@@ -403,10 +491,11 @@ private:
 // The budget is a cap on the bytes the L1 holds, its cache and what it let go
 // of, the values it served without storing them aside: a store takes room
 // from its thread's share of what is left under it, or is refused (see
-// takeRoom). The sweeps hold what it caches a headroom below the cap
-// (see sweepTarget); above that target, a store keeps its copy only if its
-// score reaches the threshold. The maintenance thread shares the room out at
-// each measure.
+// takeRoom). The sweeps hold what it caches a margin below the cap, which
+// follows what the cap must take in (see detail::Margin); above that target,
+// a store keeps its copy only if its score reaches the threshold. The
+// maintenance thread shares the room out, and sets the margin, at each
+// measure.
 //
 // The epoch advances on relais-clock (see EpochAdvancer): a request that
 // retires a block (a value it replaced, evicted or served uncached) pushes it
@@ -477,7 +566,8 @@ public:
             linear_below_ = detail::Decay::linearBelow(cfg.decay_rate);
             if (cfg.max_memory > 0) max_memory_.store(cfg.max_memory, std::memory_order_relaxed);
             const size_t max = max_memory_.load(std::memory_order_relaxed);
-            target_.store(detail::sweepTarget(max, cfg.headroom), std::memory_order_relaxed);
+            target_.store(detail::sweepTarget(max, cfg.headroom, margin_.bytes()),
+                          std::memory_order_relaxed);
             budget = max > 0;
             pressure_stalled_ = false;
             if constexpr (enabled) (void)publish();
@@ -495,7 +585,8 @@ public:
     size_t maxMemory() const { return max_memory_.load(std::memory_order_relaxed); }
 
     /// The level the sweeps hold the bytes the L1 caches at: the budget less
-    /// its headroom (see GDSFConfig::headroom). 0 without a budget.
+    /// its margin (see detail::Margin), or less its headroom when more (see
+    /// GDSFConfig::headroom). Set at each measure. 0 without a budget.
     size_t sweepTarget() const noexcept { return target_.load(std::memory_order_relaxed); }
 
     /// Warns, once, when the build and the budget do not go together
@@ -877,19 +968,31 @@ private:
         return sweep_evicted_;
     }
 
+    /// What publish() read: the bytes the L1 caches, and, for a measure, what
+    /// the stores asked for under the cap since the previous measure.
+    struct Published {
+        int64_t cached = 0;
+        uint64_t asked = 0;
+    };
+
     /// Reads the bytes the L1 holds, caches and holds in transit, and shares
-    /// the room left under the cap out, as refreshCacheBytes() does; returns
-    /// what it caches. One share at a time (share_mu_): a test refreshes on
-    /// its own thread while the maintenance thread decides. Without room to
-    /// walk the threads (an allocation failed), the shares stay as they were.
-    int64_t publish() noexcept {
+    /// the room left under the cap out, as refreshCacheBytes() does. What the
+    /// stores asked for since the previous share adds up until a measure
+    /// takes it (`measure`). One share at a time (share_mu_): a test
+    /// refreshes on its own thread while the maintenance thread decides.
+    /// Without room to walk the threads (an allocation failed), the shares
+    /// stay as they were.
+    Published publish(bool measure = false) noexcept {
         detail::L1Ledger::Reading r;
+        Published p;
         try {
             std::lock_guard one_at_a_time(share_mu_);
             const auto shared = detail::L1Ledger::readAndShare(maxMemory());
             r = shared.reading;
             reserve_.even.store(shared.even, std::memory_order_relaxed);
             reserve_.bytes.store(shared.reserve, std::memory_order_relaxed);
+            asked_unmeasured_ += shared.asked;
+            if (measure) p.asked = std::exchange(asked_unmeasured_, 0);
         } catch (...) {
             r = detail::L1Ledger::read();
         }
@@ -905,15 +1008,50 @@ private:
         const int64_t capped = r.capped();
         capped_bytes_.store(capped > 0 ? static_cast<uint64_t>(capped) : 0,
                             std::memory_order_relaxed);
-        return cached;
+        p.cached = cached;
+        return p;
     }
 
-    /// refreshCacheBytes(), and a measure of the rate at which bytes come in
-    /// (see detail::InflowMeter). The caller holds sweep_mu_.
+    /// refreshCacheBytes(), a measure of the rates at which bytes come in
+    /// and the stores ask for room (see detail::InflowMeter), and the margin
+    /// and the sweeps' target that follow (see detail::Margin). The caller
+    /// holds sweep_mu_.
     void measureLocked(std::chrono::steady_clock::time_point now) noexcept {
-        const int64_t cached = publish();
-        inflow_.measure(cached, std::exchange(evicted_since_measure_, 0), now);
+        const Published p = publish(true);
+        inflow_.measure(p.cached, std::exchange(evicted_since_measure_, 0), now);
+        demand_.add(static_cast<int64_t>(p.asked), now);
         published_at_ = now;
+        followMarginLocked(now);
+    }
+
+    /// The faster of the rate at which bytes come into the cache and the one
+    /// at which the stores ask for room under the cap, in bytes per second:
+    /// a write that replaces a copy asks for room and leaves the cache as
+    /// large, a ghost enters the cache and asks for none. The caller holds
+    /// sweep_mu_.
+    double comingRateLocked() const noexcept {
+        return std::max(inflow_.rate(), demand_.rate());
+    }
+
+    /// Sets the margin from the last measure, and the sweeps' target with it
+    /// (see detail::Margin): what the L1 holds in transit and did not serve
+    /// (what the cap bounds, less what it caches), and what comes in until a
+    /// sweep evicts as much (see detail::Margin::unseen). Not while a test
+    /// holds the decisions (see
+    /// PauseController): what it sets by hand stays. The caller holds
+    /// sweep_mu_.
+    void followMarginLocked(std::chrono::steady_clock::time_point now) noexcept {
+        const size_t max = max_memory_.load(std::memory_order_relaxed);
+        if (max == 0 || pausedForTesting()) return;
+        const uint64_t cached = cache_bytes_.load(std::memory_order_relaxed);
+        const uint64_t capped = capped_bytes_.load(std::memory_order_relaxed);
+        const double rate = comingRateLocked();
+        const size_t target = sweepTarget();
+        const std::chrono::nanoseconds unseen = detail::Margin::unseen(
+            detail::decisionWait(cached, target, rate), sweep_seconds_, target, rate);
+        const uint64_t need = detail::Margin::needed(capped > cached ? capped - cached : 0, rate, unseen);
+        target_.store(detail::sweepTarget(max, config_.headroom, margin_.follow(need, now)),
+                      std::memory_order_relaxed);
     }
 
     /// takeRoom() past the calling thread's share: the reserve, once per
@@ -1151,7 +1289,7 @@ private:
         pressure_evicted_ = 0;
 
         std::chrono::nanoseconds wait = detail::decisionWait(
-            cache_bytes_.load(std::memory_order_relaxed), sweepTarget(), inflow_.rate());
+            cache_bytes_.load(std::memory_order_relaxed), sweepTarget(), comingRateLocked());
         if (activity_due > 0) {
             if (now - activity_window_ >= kActivityPeriod) {
                 activity_window_ = now;
@@ -1301,7 +1439,17 @@ private:
         sweep_evicted_ = 0;
         evicted_since_measure_ = 0;
         inflow_ = {};
-        if constexpr (enabled) measureLocked(std::chrono::steady_clock::now());
+        demand_ = {};
+        margin_ = {};
+        target_.store(detail::sweepTarget(max_memory_.load(std::memory_order_relaxed),
+                                          config_.headroom), std::memory_order_relaxed);
+        if constexpr (enabled) {
+            {
+                std::lock_guard one_at_a_time(share_mu_);
+                asked_unmeasured_ = 0;
+            }
+            measureLocked(std::chrono::steady_clock::now());
+        }
 #if RELAIS_ENABLE_METRICS
         sweep_counters_.reset();
 #endif
@@ -1313,7 +1461,8 @@ private:
         }
         decisions_.fetch_add(1, std::memory_order_release);
         decisions_.notify_all();
-        // Registry, max_memory_ and target_ intentionally NOT cleared.
+        // Registry and max_memory_ intentionally NOT cleared; the margin starts
+        // over, from the headroom.
     }
 
     GDSFConfig config_{};
@@ -1356,10 +1505,14 @@ private:
     bool pressure_stalled_ = false;      // paused (see kStallFraction)
     uint64_t pressure_resume_above_ = 0;  // the cached bytes that end the pause
     // What the sweeps evict (see recordEvicted), the rate at which bytes come
-    // in, and the time a sweep takes (EMA, kCycleAlpha), in seconds.
+    // in, the one at which the stores ask for room under the cap, the margin
+    // that follows them (see followMarginLocked), and the time a sweep takes
+    // (EMA, kCycleAlpha), in seconds.
     uint64_t sweep_evicted_ = 0;          // by the sweep under way
     uint64_t evicted_since_measure_ = 0;  // since the last measure
     detail::InflowMeter inflow_{};
+    detail::InflowMeter demand_{};
+    detail::Margin margin_{};
     double sweep_seconds_ = 0.0;
 
     // The bytes the L1 caches, those it holds in transit, those it holds,
@@ -1372,8 +1525,10 @@ private:
     std::atomic<uint64_t> capped_bytes_{0};
     // As the last refresh under sweep_mu_ read them (see betweenMorsels).
     std::chrono::steady_clock::time_point published_at_{};
-    // One share of the room under the cap at a time (see publish).
+    // One share of the room under the cap at a time (see publish), and what
+    // the stores asked for since the last measure, under it.
     std::mutex share_mu_;
+    uint64_t asked_unmeasured_ = 0;
 
     // Raised while the maintenance thread works, lowered as it rests: a
     // thread whose share is used up wakes it only when it finds it lowered

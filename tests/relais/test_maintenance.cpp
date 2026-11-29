@@ -717,6 +717,67 @@ TEST_CASE("Maintenance - the decisions' arithmetic",
         meter.measure(9'500, 0, t0 + 21ms);
         CHECK(meter.rate() == 0.0);
     }
+
+    SECTION("[controller] the stores' demand: bytes counted by the caller, per second") {
+        detail::InflowMeter meter;
+        const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours{1};
+        auto near = [](double a, double b) { return std::abs(a - b) < 1.0; };
+
+        meter.add(5'000, t0);  // starts the window: not counted
+        meter.add(1'000, t0 + 4ms);
+        CHECK(meter.rate() == 0.0);
+        meter.add(2'000, t0 + 10ms);  // 3000 over 10 ms
+        CHECK(near(meter.rate(), 300'000.0));
+        meter.add(0, t0 + 20ms);
+        CHECK(meter.rate() == 0.0);
+    }
+
+    SECTION("[controller] the margin: what waits to be freed, and what comes in until the next decision") {
+        using detail::Margin;
+        CHECK(Margin::needed(0, 0.0, 10ms) == 0);
+        CHECK(Margin::needed(4'000, 0.0, 10ms) == 4'000);
+        CHECK(Margin::needed(0, 1e6, 10ms) == 10'000);
+        CHECK(Margin::needed(4'000, 1e6, 10ms) == 14'000);
+        CHECK(Margin::needed(4'000, 1e6, 0ms) == 4'000);
+        CHECK(Margin::needed(UINT64_MAX - 10, 1e6, 10ms) == UINT64_MAX);  // saturates
+        CHECK(Margin::needed(0, 1e30, 1000ms) == static_cast<uint64_t>(1e18));
+    }
+
+    SECTION("[controller] what comes in waits for the next decision and a sweep, no longer than 1/64 takes") {
+        using detail::Margin;
+        constexpr size_t kTarget = size_t{64} << 20;  // 1/64: 1 MiB
+        constexpr double kMiB = double(1 << 20);
+        auto near = [](std::chrono::nanoseconds a, std::chrono::nanoseconds b) {
+            return std::chrono::abs(a - b) <= 1us;
+        };
+        CHECK(near(Margin::unseen(10ms, 0.0, kTarget, 0.0), 10ms));
+        CHECK(near(Margin::unseen(10ms, 0.02, kTarget, 0.0), 30ms));     // no rate: no bound
+        CHECK(near(Margin::unseen(10ms, -1.0, kTarget, 0.0), 10ms));
+        CHECK(near(Margin::unseen(10ms, 0.02, kTarget, 10 * kMiB), 30ms));
+        CHECK(near(Margin::unseen(10ms, 0.5, kTarget, 10 * kMiB), 100ms));  // 1 MiB at 10 MiB/s
+        CHECK(Margin::unseen(10ms, 0.5, kTarget, 200 * kMiB) == 10ms);       // 5 ms: the wait
+    }
+
+    SECTION("[controller] the margin rises at once, and falls back by half a second") {
+        using detail::Margin;
+        static_assert(Margin::kHalfLife == 1000ms);
+        const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours{1};
+        Margin m;
+        CHECK(m.bytes() == 0);
+        CHECK(m.follow(800'000, t0) == 800'000);           // the first measure
+        CHECK(m.follow(1'000'000, t0 + 1ms) == 1'000'000);  // up: at once
+        // Down: halfway to what is needed per half-life.
+        CHECK(m.follow(200'000, t0 + 1001ms) == 600'000);
+        CHECK(m.follow(200'000, t0 + 2001ms) == 400'000);
+        CHECK(m.follow(0, t0 + 3001ms) == 200'000);
+        // Never below what is needed, however long it waited.
+        CHECK(m.follow(150'000, t0 + 3001ms + std::chrono::hours{1}) == 150'000);
+        // Up again from there, at once.
+        CHECK(m.follow(500'000, t0 + 3002ms + std::chrono::hours{1}) == 500'000);
+        // A measure stamped before the last one (a test's own clock): it stays.
+        CHECK(m.follow(100'000, t0 + 2002ms + std::chrono::hours{1}) == 500'000);
+        CHECK(m.bytes() == 500'000);
+    }
 }
 
 // #############################################################################
