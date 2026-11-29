@@ -240,14 +240,14 @@ void storeAll(const Keys& k, int64_t variant) {
     }
 }
 
-/// Ghosts for keys that hold no entry: a key kept behind a pointer takes a
-/// node, a ghost included.
+/// Ghosts for keys that hold no entry, each with its block: a key kept
+/// behind a pointer takes a node, a ghost included.
 void insertGhosts(const Keys& k) {
-    for (int64_t key : k.items) (void)tier<ItemTier>().map().insert_ghost(key, 3, 200, 0);
-    for (int64_t key : k.orders) (void)tier<OrderTier>().map().insert_ghost(key, 3, 200, 0);
-    for (const auto& key : k.pairs) (void)tier<PairTier>().map().insert_ghost(key, 3, 200, 0);
-    for (const auto& key : k.pages) (void)tier<PageTier>().map().insert_ghost(key, 3, 200, 0);
-    for (const auto& key : k.assorted) (void)tier<AssortedTier>().map().insert_ghost(key, 3, 200, 0);
+    for (int64_t key : k.items) (void)tier<ItemTier>().map().insert_ghost(key, 3, 200);
+    for (int64_t key : k.orders) (void)tier<OrderTier>().map().insert_ghost(key, 3, 200);
+    for (const auto& key : k.pairs) (void)tier<PairTier>().map().insert_ghost(key, 3, 200);
+    for (const auto& key : k.pages) (void)tier<PageTier>().map().insert_ghost(key, 3, 200);
+    for (const auto& key : k.assorted) (void)tier<AssortedTier>().map().insert_ghost(key, 3, 200);
 }
 
 /// An insert of a key already there: the new entry is built, then destroyed
@@ -288,7 +288,7 @@ void sweepTier(int64_t round) {
 }
 
 /// A period of activity for every chunk of every tier: their next sweeps
-/// decay each ghost once (see GDSFPolicy::kAgingTicks), and rewrite its bucket.
+/// decay each ghost once (see GDSFPolicy::kAgingTicks), in its block.
 void agePeriod() {
     TestInternals::startTierAgingNow(tier<ItemTier>());
     TestInternals::startTierAgingNow(tier<OrderTier>());
@@ -589,6 +589,12 @@ TEST_CASE("Ledger - counts exactly the room of the blocks the L1 holds", "[ledge
         insertExisting(k);
     }
     check("replace");
+
+    {
+        Recording recording;
+        storeAll(ghosts, 0);  // every ghost replaced by an entry: its block retired, not freed
+    }
+    check("promote");
 
     {
         Recording recording;
@@ -1052,50 +1058,182 @@ TEST_CASE("Ledger - what a cleanup removes is in transit until the epoch frees i
     CHECK(freed.cached() == removed.cached());
 }
 
-TEST_CASE("Ledger - the buckets a sweep's ghost pass rewrites are in transit until freed",
+TEST_CASE("Ledger - a sweep decays ghosts in their blocks, and those it drops are in transit until freed",
           "[ledger][transit]")
 {
     warmUp();
-    // Keys behind a pointer: a ghost's decay writes its key and count in a
-    // new node, and retires the old one.
+    // Keys behind a pointer: a ghost takes a node and its block.
     Keys k = makeKeys(80'000'000, 0, 0, 0, 600, 0);
+    using Map = PageTier::Map;
+    using PageLayout = EntryLayout<std::string, Page, PageMetadata, true,
+                                   jcailloux::relais::cache::detail::AutoHash<std::string>>;
+    auto& map = tier<PageTier>().map();
     {
         Recording recording;
         insertGhosts(k);
-        TestInternals::freeRetired(tier<PageTier>().map());
+        TestInternals::freeRetired(map);
     }
     Reading base = readNow();
     const L1Ledger::Reading before = L1Ledger::read();
-    const long ghosts = tier<PageTier>().map().totalEntries();
+    const long entries = map.totalEntries();
+    const auto ghosts = static_cast<int64_t>(k.pages.size());
 
-    // A reader holds the epoch; a sweep under no pressure, a period of
-    // activity on, decays the ghosts and evicts nothing.
+    // A reader holds the epoch; the sweeps run under no pressure, and evict
+    // nothing but the ghosts that decay to 0.
     std::optional<epoch::EpochGuard> reader{epoch::EpochGuard::acquire()};
     TestInternals::setThreshold(0.0f);
-    agePeriod();
-    {
-        Recording recording;
+    auto sweepPages = [] {
+        agePeriod();
         constexpr long kChunks = 4;
         for (long c = 0; c < kChunks; ++c) {
             (void)tier<PageTier>().sweepChunk(c, kChunks, [](const auto&, auto&, auto&, long) { return false; });
         }
+    };
+
+    // A period: each ghost decays once (3 to 2), in its block. Nothing is
+    // allocated or retired, the table untouched.
+    {
+        Recording recording;
+        sweepPages();
     }
     balanced(base, "decayed");
-    REQUIRE(tier<PageTier>().map().totalEntries() == ghosts);
+    REQUIRE(map.totalEntries() == entries);
+    for (const auto& key : k.pages) REQUIRE(map.find(key).ghostCount() == 2);
     const L1Ledger::Reading decayed = L1Ledger::read();
-    const int64_t in_transit = decayed.transit - before.transit;
-    CHECK(in_transit > 0);
+    CHECK(decayed.held == before.held);
+    CHECK(decayed.transit == before.transit);
+
+    // Two more: they decay to 0 and go, each with its node and its block, in
+    // transit while the reader holds the epoch.
+    {
+        Recording recording;
+        sweepPages();
+        sweepPages();
+    }
+    balanced(base, "dropped");
+    for (const auto& key : k.pages) REQUIRE_FALSE(map.find(key));
+    const L1Ledger::Reading dropped = L1Ledger::read();
+    const int64_t in_transit = dropped.transit - before.transit;
+    // Each node and block at least at its class (see EntryLayout); a node
+    // holds a copy of its key, the size of its characters.
+    int64_t dropped_bytes = ghosts * static_cast<int64_t>(Map::ghostBlockBytes());
+    for (const auto& key : k.pages) {
+        dropped_bytes += static_cast<int64_t>(Map::slotBytes(std::string(key)) - PageLayout::kTableShare);
+    }
+    CHECK(in_transit >= dropped_bytes);
 
     reader.reset();
     {
         Recording recording;
-        TestInternals::reclaimRetired(tier<PageTier>().map());
+        TestInternals::reclaimRetired(map);
     }
     balanced(base, "freed");
     const L1Ledger::Reading freed = L1Ledger::read();
-    CHECK(decayed.held - freed.held == in_transit);
+    CHECK(dropped.held - freed.held == in_transit);
     CHECK(freed.transit == before.transit);
-    CHECK(freed.cached() == decayed.cached());
+    CHECK(freed.cached() == dropped.cached());
+}
+
+TEST_CASE("Ledger - a miss counts in its ghost's block, and writes nothing to the table",
+          "[ledger][ghost]")
+{
+    warmUp();
+    // Keys behind a pointer: a write to the table would take a new node, and
+    // retire the old one.
+    Keys k = makeKeys(81'000'000, 0, 0, 0, 300, 0);
+    using Map = PageTier::Map;
+    using jcailloux::relais::cache::detail::GhostBlock;
+    using jcailloux::relais::cache::detail::GDSFScoreData;
+    auto& map = tier<PageTier>().map();
+    {
+        Recording recording;
+        insertGhosts(k);
+        TestInternals::freeRetired(map);
+    }
+    // Each ghost's block takes the room of its class, which the score gives
+    // it beside its slot, or more: the allocator may hand out a larger free
+    // block, which the ledger reads on it.
+    std::vector<uintptr_t> ghosts;
+    std::vector<void*> blocks;
+    for (const auto& key : k.pages) {
+        auto r = map.find(key);
+        REQUIRE(r.isGhost());
+        ghosts.push_back(r.tagged.bits);
+        blocks.push_back(reinterpret_cast<char*>(r.ghost()) - offsetof(PoolBlock<GhostBlock>, value));
+        CHECK(relais_test::blockRoom(blocks.back()) >= Map::ghostBlockBytes());
+    }
+    std::vector<Page> pages;
+    for (const auto& key : k.pages) pages.push_back(makePage(seedOf(key)));
+    Reading base = readNow();
+    const L1Ledger::Reading before = L1Ledger::read();
+
+    // A ghost inserted over one changes nothing: its block is freed at once.
+    {
+        Recording recording;
+        insertGhosts(k);
+    }
+    balanced(base, "inserted again");
+    CHECK(L1Ledger::read().held == before.held);
+
+    // Nothing qualifies: each value read is served uncached, its ghost counts
+    // the access.
+    TestInternals::setThreshold(1e30f);
+    {
+        Recording recording;
+        for (size_t i = 0; i < k.pages.size(); ++i) {
+            const std::string& key = k.pages[i];
+            auto hit = tier<PageTier>().admitFill(key, pages[i], std::nullopt,
+                [&key] { return makePageMetadata(key, 1); });
+            REQUIRE_FALSE(hit);
+        }
+    }
+    TestInternals::setThreshold(0.0f);
+    balanced(base, "read");
+    const L1Ledger::Reading read = L1Ledger::read();
+    CHECK(read.held == before.held);
+    CHECK(read.transit == before.transit);
+    for (size_t i = 0; i < k.pages.size(); ++i) {
+        auto r = map.find(k.pages[i]);
+        REQUIRE(r.isGhost());
+        CHECK(r.tagged.bits == ghosts[i]);  // the same ghost, in the same node
+        CHECK(r.ghostCount() == 3 + GDSFScoreData::kCountScale);
+    }
+
+    // Replaced by an entry (a write's, or a fill's that qualifies), or
+    // removed, a ghost's block is freed with what the epoch frees: none of
+    // them is left alive. A reader holds the epoch meanwhile: nothing retired
+    // is freed before the end, and no block of a ghost handed out again.
+    {
+        Recording recording;
+        std::optional<epoch::EpochGuard> reader{epoch::EpochGuard::acquire()};
+        for (size_t i = 0; i < k.pages.size(); ++i) {
+            const std::string& key = k.pages[i];
+            switch (i % 3) {
+                case 0:
+                    (void)tier<PageTier>().store(key, makePage(seedOf(key)), makePageMetadata(key, 1));
+                    break;
+                case 1: {
+                    Page page = makePage(seedOf(key));  // its blocks in the record
+                    REQUIRE(tier<PageTier>().admitFill(key, page, std::nullopt,
+                        [&key] { return makePageMetadata(key, 1); }));
+                    break;
+                }
+                default:
+                    (void)map.remove(key);
+            }
+        }
+        reader.reset();
+        TestInternals::freeRetired(map);
+    }
+    balanced(base, "replaced or removed");
+    for (void* block : blocks) CHECK(ProcessBlocks::instance().roomOf(block) == 0);
+
+    {
+        Recording recording;
+        for (const auto& key : k.pages) (void)map.remove(key);
+        TestInternals::freeRetired(map);
+    }
+    balanced(base, "removed");
 }
 
 namespace {

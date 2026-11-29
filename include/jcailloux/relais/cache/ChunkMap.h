@@ -141,13 +141,14 @@ struct AutoHash<std::tuple<Ts...>> {
 // - epoch::memory_pool<CacheEntry> for safe deferred destruction
 // - epoch::EpochGuard (ticket-based) for thread-agnostic read protection
 // - Chunk-based partial cleanup for incremental eviction
-// - Optional ghost entries (HasGhost = true) via tagged pointers (zero allocation)
+// - Optional ghosts (HasGhost = true): a key's read count kept without its
+//   entry, in a block of its own (GhostBlock)
 // - With CountsBytes, the L1 ledger's accounting of every block it holds
 //
 // ParlayHash stores pair<K, TaggedEntry> directly in bucket buffers when K is
 // trivially copyable, and in a node behind a pointer otherwise (EntryLayout).
-// TaggedEntry is 8 bytes: either a real pointer to a CacheEntry, or ghost data
-// encoded inline (bit 0 = ghost flag).
+// TaggedEntry is 8 bytes: a pointer to a CacheEntry, or to a ghost's block
+// (bit 0 set).
 //
 // When HasGhost = false (default), all ghost code is eliminated at compile time.
 //
@@ -183,6 +184,9 @@ public:
     /// The bytes `key` costs the table beside its entry (see EntryLayout).
     [[nodiscard]] static size_t slotBytes(const K& key) { return Layout::slotBytes(key); }
 
+    /// The bytes a ghost takes beside its key's slot (see EntryLayout).
+    [[nodiscard]] static size_t ghostBlockBytes() { return Layout::ghostBlockBytes(); }
+
     struct FindResult {
         TaggedEntry tagged{};
         epoch::EpochGuard guard;
@@ -204,9 +208,9 @@ public:
             return tagged.asReal<EntryHeader>();
         }
 
+        GhostBlock* ghost() const { return tagged.asGhost(); }
         uint32_t ghostCount() const { return tagged.ghostCount(); }
         uint32_t ghostBytes() const { return tagged.ghostBytes(); }
-        uint8_t ghostFlags() const { return tagged.ghostFlags(); }
     };
 
     using MapType = typename Layout::MapType;
@@ -262,7 +266,7 @@ public:
     /// Insert or replace entry. Returns epoch-guarded result pointing to the
     /// NEW entry. EpochGuard is acquired BEFORE the Upsert to protect the new
     /// entry from concurrent Upsert + Retire by another thread.
-    /// Old real entry is retired via pool. Old ghost is a no-op (inline data).
+    /// What it replaces is retired: an entry, or a ghost's block.
     /// The new entry's metadata takes over the history of what it replaces,
     /// as the Upsert reads it (see mergeHistory).
     FindResult upsert(const K& key, V value, Metadata meta = {}) {
@@ -279,9 +283,10 @@ public:
         bool inserted = !old.has_value();
         if constexpr (HasGhost) {
             // new entry is always real: +1 unless it replaces a real one (a
-            // ghost or update_ghost's empty placeholder counts as absent)
+            // ghost counts as absent)
             if (inserted || !old->isReal())
                 live_count_.fetch_add(1, std::memory_order_relaxed);
+            if (!inserted && old->isGhost()) ghostPool().Retire(old->asGhost());
         }
         if (!inserted && old->isReal()) {
             pool_.Retire(static_cast<CacheEntry*>(old->template asReal<EntryHeader>()));
@@ -304,6 +309,7 @@ public:
         if constexpr (HasGhost) {
             if (inserted || !old->isReal())
                 live_count_.fetch_add(1, std::memory_order_relaxed);
+            if (!inserted && old->isGhost()) ghostPool().Retire(old->asGhost());
         }
         if (!inserted && old->isReal()) {
             pool_.Retire(static_cast<CacheEntry*>(old->template asReal<EntryHeader>()));
@@ -317,17 +323,19 @@ public:
     /// it took over the history of what it replaces, as often as the Upsert
     /// reads the bucket again (no side effect). Refused (was_refused): a key
     /// the map holds something of gets a ghost instead, with the count the
-    /// entry would have started from and admit.ghostBytes(fresh), and a real
-    /// entry it replaces leaves the cache as a sweep's eviction does, in
-    /// transit until freed (see RetiresInTransit); a key it holds nothing of
-    /// gets nothing (a ghost counts reads, and a write is none: refused
-    /// writes of new keys would grow the table for nothing). The new entry,
-    /// never published, is retired in transit when `viewed` (the result
-    /// points at it, readable under its guard), or freed at once (an empty
-    /// result): no reader ever saw it. Stored, a real entry it replaces is
+    /// entry would have started from and admit.ghostBytes(fresh), and what it
+    /// replaces (a real entry, a ghost's block) leaves the cache as a sweep's
+    /// eviction does, in transit until freed (see RetiresInTransit); a key it
+    /// holds nothing of gets nothing (a ghost counts reads, and a write is
+    /// none: refused writes of new keys would grow the table for nothing).
+    /// The new entry, never published, is retired in transit when `viewed`
+    /// (the result points at it, readable under its guard), or freed at once
+    /// (an empty result): no reader ever saw it. Stored, what it replaces is
     /// retired as upsert() retires it. A refusal is looked for before the
-    /// Upsert (admit.scores(): it may refuse on the score): a key absent then
-    /// is refused without a write to the table.
+    /// Upsert (admit.scores(): it may refuse on the score), without a write
+    /// to the table: a key absent then gets nothing, and a key's ghost stays,
+    /// its count dropped in its block to the count the entry would have
+    /// started from (see refusesOverGhost).
     template<typename Admit>
     FindResult upsert_admitted(const K& key, const hashed_key& hk, V value, Metadata meta,
                                Admit& admit, bool viewed)
@@ -338,49 +346,89 @@ public:
         auto* new_entry = pool_.New(std::move(value), std::move(meta));
         auto new_te = TaggedEntry::fromReal(static_cast<EntryHeader*>(new_entry));
         const bool room = admit.room(std::as_const(*new_entry));
-        if ((!room || admit.scores()) && !map_.Find_in_epoch(hk)
-            && (!room || !admit.keeps(std::as_const(new_entry->metadata), std::as_const(*new_entry)))) {
-            return refusedNew(new_entry, new_te, std::move(guard), viewed, nullptr, false);
+        if (!room || admit.scores()) {
+            const auto found = map_.Find_in_epoch(hk);
+            const bool refused = !found
+                ? !room || !admit.keeps(std::as_const(new_entry->metadata), std::as_const(*new_entry))
+                : found->isGhost() && refusesOverGhost(*found->asGhost(), *new_entry, room, admit);
+            if (refused) return refusedNew(new_entry, new_te, std::move(guard), viewed, nullptr, nullptr, false);
         }
         bool refused = false;
-        TaggedEntry ghost{};
+        // The ghost of a refusal, built on the first and published only if
+        // the Upsert commits one.
+        GhostBlock* ghost = nullptr;
         auto old = map_.Upsert_in_epoch(hk,
             [&](std::optional<TaggedEntry> opt) -> TaggedEntry {
                 if (opt) mergeHistory(new_entry->metadata, *opt);
                 refused = !room
                        || !admit.keeps(std::as_const(new_entry->metadata), std::as_const(*new_entry));
                 if (!refused) return new_te;
-                ghost = TaggedEntry::fromGhost(new_entry->metadata.gdsfData().rawCount(),
-                                               admit.ghostBytes(std::as_const(*new_entry)), 0);
-                return ghost;
+                const uint32_t count = new_entry->metadata.gdsfData().rawCount();
+                if (ghost) ghost->count.store(count, std::memory_order_relaxed);
+                else ghost = ghostPool().New(count, admit.ghostBytes(std::as_const(*new_entry)));
+                return TaggedEntry::fromGhost(ghost);
             });
         const bool inserted = !old.has_value();
         auto* replaced = old.has_value() && old->isReal()
             ? static_cast<CacheEntry*>(old->template asReal<EntryHeader>()) : nullptr;
+        GhostBlock* replaced_ghost = old.has_value() ? old->asGhost() : nullptr;
         if (!refused) {
+            if (ghost) ghostPool().Delete(ghost);
             if (!replaced) live_count_.fetch_add(1, std::memory_order_relaxed);
             if (replaced) pool_.Retire(replaced);
+            if (replaced_ghost) ghostPool().Retire(replaced_ghost);
             return {new_te, std::move(guard), inserted};
         }
         if (inserted) {
             // Gone since the look: nothing is kept of it, its ghost neither
-            // (unless written over meanwhile).
-            map_.Remove_if(key,
-                [ghost](const auto& kv) { return kv.second.bits == ghost.bits; },
-                [](const auto&) { return true; });
+            // (unless written over or removed meanwhile, by a thread that
+            // retires it).
+            const TaggedEntry published = TaggedEntry::fromGhost(ghost);
+            if (map_.Remove_if(key,
+                    [published](const auto& kv) { return kv.second.bits == published.bits; },
+                    [](const auto&) { return true; })) {
+                replaced_ghost = ghost;
+            }
         }
         if (replaced) live_count_.fetch_sub(1, std::memory_order_relaxed);
-        return refusedNew(new_entry, new_te, std::move(guard), viewed, replaced, inserted);
+        return refusedNew(new_entry, new_te, std::move(guard), viewed, replaced, replaced_ghost,
+                          inserted);
     }
 
-    /// The end of a refused upsert_admitted: the real entry it replaced, if
-    /// any, and the new entry if viewed, retired in transit; the new entry
+    /// Whether a write is refused over the key's ghost `ghost`, on the count
+    /// its entry would start from (mergeFromGhost). Refused, the ghost takes
+    /// that count, in its block: the ghost a refused write leaves, without a
+    /// write to the table nor a block of its own. A miss or a sweep that
+    /// changes the count meanwhile has the decision taken again on what it
+    /// left. Read under the caller's guard.
+    template<typename Admit>
+    static bool refusesOverGhost(GhostBlock& ghost, CacheEntry& fresh, bool room, Admit& admit)
+        requires (HasGhost && GhostMergeable<Metadata>)
+    {
+        uint32_t seen = ghost.count.load(std::memory_order_relaxed);
+        for (;;) {
+            fresh.metadata.mergeFromGhost(seen);
+            if (room && admit.keeps(std::as_const(fresh.metadata), std::as_const(fresh))) return false;
+            if (ghost.count.compare_exchange_weak(seen, fresh.metadata.gdsfData().rawCount(),
+                                                  std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+    }
+
+    /// The end of a refused upsert_admitted: what left the table (the real
+    /// entry or the ghost's block it replaced, or its own ghost removed
+    /// again), and the new entry if viewed, retired in transit; the new entry
     /// freed otherwise.
     FindResult refusedNew(CacheEntry* new_entry, TaggedEntry new_te, epoch::EpochGuard guard,
-                          bool viewed, CacheEntry* replaced, bool inserted) {
+                          bool viewed, CacheEntry* replaced, GhostBlock* gone_ghost,
+                          bool inserted) {
         {
             auto in_transit = retiresInTransit();
             if (replaced) pool_.Retire(replaced);
+            if constexpr (HasGhost) {
+                if (gone_ghost) ghostPool().Retire(gone_ghost);
+            }
             if (viewed) pool_.Retire(new_entry);
         }
         if (viewed) return {new_te, std::move(guard), inserted, true};
@@ -388,36 +436,20 @@ public:
         return {TaggedEntry{}, std::move(guard), inserted, true};
     }
 
-    /// Insert ghost entry (zero allocation — data encoded inline in TaggedEntry).
-    /// Only if key doesn't exist (never replaces a real entry).
-    /// Returns true if inserted, false if key already existed.
-    bool insert_ghost(const K& key, uint32_t count, uint32_t bytes, uint8_t flags)
-        requires (HasGhost)
-    {
-        auto te = TaggedEntry::fromGhost(count, bytes, flags);
-        auto existing = map_.Insert(key, te);
-        return !existing.has_value();
-    }
-
-    /// Update a ghost entry via read-modify-write (Upsert).
-    /// No-op if the entry is not a ghost or doesn't exist.
-    template<typename Mutator>
-    void update_ghost(const K& key, Mutator&& mutator) requires (HasGhost) {
-        auto hk = make_key(key);
-        map_.prefetch_for(hk);
-        auto old = map_.Upsert_in_epoch(hk,
-            [&](std::optional<TaggedEntry> opt) -> TaggedEntry {
-                if (opt && opt->isGhost()) return mutator(*opt);
-                return opt.value_or(TaggedEntry{});
-            });
-        // If key didn't exist, we inserted an empty TaggedEntry — remove it, and
-        // only it: a real entry stored meanwhile must stay (removing it would
-        // also skip its Retire).
-        if (!old.has_value()) {
-            map_.Remove_if(key,
-                [](const auto& kv) { return kv.second.empty(); },
-                [](const auto&) { return true; });
+    /// Insert a ghost of `count` and `bytes` (see GhostBlock), only if the
+    /// key holds nothing (never replaces a real entry). Returns true if
+    /// inserted; false if the key held something already, and the ghost's
+    /// block, never published, freed at once. Once in, the ghost changes in
+    /// its block only (FindResult::ghost()): its count, raised by a miss or
+    /// decayed by a sweep, under a guard taken before it was read.
+    bool insert_ghost(const K& key, uint32_t count, uint32_t bytes) requires (HasGhost) {
+        auto* ghost = ghostPool().New(count, bytes);
+        auto existing = map_.Insert(key, TaggedEntry::fromGhost(ghost));
+        if (existing.has_value()) {
+            ghostPool().Delete(ghost);
+            return false;
         }
+        return true;
     }
 
     /// Insert entry only if key doesn't exist.
@@ -435,8 +467,8 @@ public:
         return true;
     }
 
-    /// Remove entry by key. Retires real entries via pool; ghost removal is a no-op.
-    /// Returns true if removed.
+    /// Remove entry by key. Retires what the key held: its entry, or its
+    /// ghost's block. Returns true if removed.
     bool remove(const K& key) {
         auto old = map_.Remove(key);
         if (!old.has_value()) return false;
@@ -444,6 +476,7 @@ public:
         if constexpr (HasGhost) {
             if (te.isReal())
                 live_count_.fetch_sub(1, std::memory_order_relaxed);
+            if (te.isGhost()) ghostPool().Retire(te.asGhost());
         }
         if (te.isReal()) {
             pool_.Retire(static_cast<CacheEntry*>(te.template asReal<EntryHeader>()));
@@ -606,12 +639,13 @@ public:
     }
 
     /// While it lives, what the calling thread retires from this map's pools
-    /// (its entries, parlay's links and nodes) is no longer cached, but held
-    /// until the epoch frees it, which a reader that holds a guard can delay
-    /// past the next sweeps: counted in transit until then (see L1Ledger).
-    /// For what a sweep gives up: its evictions, and the buckets its ghost
-    /// pass rewrites. Each block retired meanwhile is read once more; no
-    /// retire outside its scope pays for it.
+    /// (its entries, its ghosts' blocks, parlay's links and nodes) is no
+    /// longer cached, but held until the epoch frees it, which a reader that
+    /// holds a guard can delay past the next sweeps: counted in transit until
+    /// then (see L1Ledger). For what a sweep gives up: its evictions, the
+    /// ghosts it drops, and the buckets its insertions of ghosts rewrite.
+    /// Each block retired meanwhile is read once more; no retire outside its
+    /// scope pays for it.
     class RetiresInTransit {
     public:
         explicit RetiresInTransit(ChunkMap& map) : map_(map) {
@@ -619,6 +653,7 @@ public:
                 entries_ = map_.pool_.weigh_retires(true);
                 links_ = map_.map_.m.link_pool->weigh_retires(true);
                 if constexpr (kIndirectKeys) nodes_ = map_.map_.entries_.data_pool->weigh_retires(true);
+                if constexpr (HasGhost) ghosts_ = ghostPool().weigh_retires(true);
             }
         }
         ~RetiresInTransit() {
@@ -626,6 +661,7 @@ public:
                 map_.pool_.weigh_retires(entries_);
                 map_.map_.m.link_pool->weigh_retires(links_);
                 if constexpr (kIndirectKeys) map_.map_.entries_.data_pool->weigh_retires(nodes_);
+                if constexpr (HasGhost) ghostPool().weigh_retires(ghosts_);
             }
         }
         RetiresInTransit(const RetiresInTransit&) = delete;
@@ -634,13 +670,14 @@ public:
     private:
         ChunkMap& map_;
         // The settings it found, restored as it ends: scopes nest.
-        bool entries_ = false, links_ = false, nodes_ = false;
+        bool entries_ = false, links_ = false, nodes_ = false, ghosts_ = false;
     };
 
     [[nodiscard]] RetiresInTransit retiresInTransit() { return RetiresInTransit{*this}; }
 
-    /// Frees up to `n` blocks from each of the map's pools (its entries,
-    /// parlay's links and, for keys kept behind a pointer, its nodes) of what
+    /// Frees up to `n` blocks from each of the map's pools (its entries, its
+    /// ghosts' blocks, parlay's links and, for keys kept behind a pointer, its
+    /// nodes) of what
     /// the calling thread retired there and no reader can still see, as its
     /// next retires into each would. For the maintenance thread, which frees
     /// what its sweeps retired a slice at a time, not at its next sweep.
@@ -654,6 +691,7 @@ public:
         };
         add(map_.m.link_pool->release_retired(n));
         if constexpr (kIndirectKeys) add(map_.entries_.data_pool->release_retired(n));
+        if constexpr (HasGhost) add(ghostPool().release_retired(n));
         return left;
     }
 
@@ -706,6 +744,8 @@ private:
         &kL1Ledger, &Layout::weighNode, &kL1Transit};
     static constexpr epoch::pool_accounting<typename Layout::Link> kLinkAccounting{
         &kL1Ledger, &Layout::weighLink, &kL1Transit};
+    static constexpr epoch::pool_accounting<GhostBlock> kGhostAccounting{
+        &kL1Ledger, &Layout::weighGhost, &kL1Transit};
 
     /// Removes the keys a cleanup selected; returns how many it removed. What
     /// it retires is in transit until freed (see RetiresInTransit): the bytes
@@ -769,6 +809,18 @@ private:
         static auto* p = [] {
             auto* pool = new epoch::memory_pool<CacheEntry>();
             if constexpr (kCountsBytes) pool->set_accounting(&kEntryAccounting);
+            return pool;
+        }();
+        return *p;
+    }
+
+    // The ghosts' blocks, in a pool of their own, allocated on the heap and
+    // never freed, as the entry pool. With CountsBytes, it reports each block
+    // to the L1 ledger from its construction to its destruction.
+    static epoch::memory_pool<GhostBlock>& ghostPool() requires (HasGhost) {
+        static auto* p = [] {
+            auto* pool = new epoch::memory_pool<GhostBlock>();
+            if constexpr (kCountsBytes) pool->set_accounting(&kGhostAccounting);
             return pool;
         }();
         return *p;

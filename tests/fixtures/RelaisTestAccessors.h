@@ -342,7 +342,7 @@ struct TestInternals {
         return Repo::cache().totalEntries();
     }
 
-    /// Destroy all deferred entries in the epoch pool.
+    /// Destroy all deferred entries and ghosts' blocks in the epoch pools.
     /// Only safe after resetEntityCacheState (map is empty), the sweeps
     /// excluded (HoldSweepExclusion): the maintenance thread frees its own
     /// lists under the exclusion.
@@ -350,30 +350,34 @@ struct TestInternals {
     static void clearEntityCachePools() {
         auto& cache = Repo::cache();
         cache.pool_.clear();
+        if constexpr (requires { cache.ghostPool(); }) cache.ghostPool().clear();
     }
 
     /// Free every retired block of a map's pools, from every thread's retire
-    /// list: its entries, parlay's links and, for keys kept behind a pointer,
-    /// its nodes (pools shared by the maps of one key type). Only safe while no
-    /// thread reads a map of that key type. Excluded from the sweeps, as a
-    /// pass is: the maintenance thread frees its own lists under the
-    /// exclusion.
+    /// list: its entries, its ghosts' blocks, parlay's links and, for keys
+    /// kept behind a pointer, its nodes (pools shared by the maps of one key
+    /// type). Only safe while no thread reads a map of that key type.
+    /// Excluded from the sweeps, as a pass is: the maintenance thread frees
+    /// its own lists under the exclusion.
     template<typename Map>
     static void freeRetired(Map& map) {
         auto exclusion = jcailloux::relais::cache::GDSFPolicy::instance().lockForPass();
         map.pool_.clear();
         map.map_.m.link_pool->clear();
         if constexpr (Map::kIndirectKeys) map.map_.entries_.data_pool->clear();
+        if constexpr (requires { map.ghostPool(); }) map.ghostPool().clear();
     }
 
     /// Free what the calling thread retired from a map's pools and no epoch
-    /// still protects, as the epoch frees it (two advances): its entries,
-    /// parlay's links and, for keys kept behind a pointer, its nodes.
+    /// still protects, as the epoch frees it (two advances): its entries, its
+    /// ghosts' blocks, parlay's links and, for keys kept behind a pointer, its
+    /// nodes.
     template<typename Map>
     static void reclaimRetired(Map& map) {
         map.pool_.reclaim();
         map.map_.m.link_pool->reclaim();
         if constexpr (Map::kIndirectKeys) map.map_.entries_.data_pool->reclaim();
+        if constexpr (requires { map.ghostPool(); }) map.ghostPool().reclaim();
     }
 
     /// The table of a repo's entity tier, and of its list tier.
@@ -770,7 +774,6 @@ struct TestInternals {
     struct GhostTestData {
         uint32_t access_count{0};
         uint32_t estimated_bytes{0};
-        uint8_t flags{0};
     };
 
     /// Check if an entry is a ghost (admission-control placeholder).
@@ -781,8 +784,7 @@ struct TestInternals {
         return result.isGhost();
     }
 
-    /// Get ghost data for a cached ghost entry.
-    /// Ghost data is read inline from the TaggedEntry (zero pointer dereference).
+    /// Get ghost data for a cached ghost entry, read in its block.
     template<typename Repo, typename Key>
     static std::optional<GhostTestData> getGhostData(const Key& key) {
         auto result = Repo::cache().find(key);
@@ -790,7 +792,6 @@ struct TestInternals {
         GhostTestData d;
         d.access_count = result.ghostCount();
         d.estimated_bytes = result.ghostBytes();
-        d.flags = result.ghostFlags();
         return d;
     }
 

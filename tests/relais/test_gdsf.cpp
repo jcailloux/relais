@@ -1706,13 +1706,22 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
         // freed meanwhile.
         auto reader = epoch::EpochGuard::acquire();
 
+        std::vector<size_t> entry_bytes(kEntries + 1);
+        for (int64_t i = 1; i <= kEntries; ++i)
+            entry_bytes[static_cast<size_t>(i)] = *TestInternals::entityEntryBytes<GDSFItemRepo>(i);
         policy.sweepNow();
         const size_t kept = GDSFItemRepo::size();
         REQUIRE(kept < static_cast<size_t>(kEntries));
         CHECK_FALSE(policy.isAboveTarget());
-        // What it evicted, at each entry's own count: no more than was cached.
-        CHECK(TestInternals::lastSweepEvicted() > 0);
-        CHECK(TestInternals::lastSweepEvicted() <= full - empty);
+        // What it evicted, at each entry's own count, less the block of the
+        // ghost each leaves: what eviction gave back.
+        uint64_t evicted = 0;
+        for (int64_t i = 1; i <= kEntries; ++i) {
+            if (TestInternals::isGhostEntry<GDSFItemRepo>(i))
+                evicted += entry_bytes[static_cast<size_t>(i)] - TestInternals::EntityMap<GDSFItemRepo>::ghostBlockBytes();
+        }
+        CHECK(evicted > 0);
+        CHECK(TestInternals::lastSweepEvicted() == evicted);
         CHECK(policy.transitBytes() > transit_before);
         CHECK(L1Ledger::sum() > static_cast<int64_t>(policy.maxMemory()));  // still held
 
@@ -1727,6 +1736,43 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
     TestInternals::freeRetired(TestInternals::entityMapOf<GDSFItemRepo>());
     policy.refreshCacheBytes();
     CHECK(policy.transitBytes() == transit_before);
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - the ghosts the maintenance thread drops leave the transit as it frees them",
+          "[gdsf][budget][transit][ghost]")
+{
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    TestInternals::PauseController pause;  // the activity's sweeps only
+    auto& map = TestInternals::entityMapOf<GDSFItemRepo>();
+
+    // Ghosts of count 0: the next sweep of their chunk drops them, whatever
+    // the periods of activity.
+    constexpr int64_t kGhosts = 2000;
+    {
+        TestInternals::HoldSweepExclusion hold;
+        for (int64_t i = 1; i <= kGhosts; ++i) REQUIRE(map.insert_ghost(i, 0, 100));
+    }
+    TestInternals::freeRetired(map);
+    policy.refreshCacheBytes();
+    const uint64_t transit_before = policy.transitBytes();
+
+    // A cycle of activity: the maintenance thread sweeps every chunk, and
+    // retires each ghost's block, in transit.
+    jcailloux::relais::cache::detail::L1Ledger::tick(GDSFPolicy::kAgingTicks);
+    policy.awaitSweeps();
+    for (int64_t i = 1; i <= kGhosts; ++i) REQUIRE_FALSE(map.find(i));
+
+    // It frees what it retired a slice at each turn, as the epoch moves.
+    bool freed = false;
+    for (int turn = 0; turn < 1000 && !freed; ++turn) {
+        TestInternals::awaitReadyFreed();
+        policy.refreshCacheBytes();
+        freed = policy.transitBytes() <= transit_before;
+    }
+    CHECK(freed);
 
     resetAllTestRepos();
 }
@@ -2433,11 +2479,15 @@ TEST_CASE("GDSF - at the cap, stores are refused, whatever their score",
         CHECK(ghost->access_count == kAccess - 1);  // a write's copy's count
         CHECK(GDSFItemRepo::size() == 0);
 
-        // Over its ghost: the ghost, less a write's penalty.
+        // Over its ghost: the ghost, less a write's penalty, in its block:
+        // the table holds the same ghost.
+        auto& map = TestInternals::entityMapOf<GDSFItemRepo>();
+        const uintptr_t held_ghost = map.find(kResident).tagged.bits;
         REQUIRE_FALSE(TestInternals::storeAsWrite<GDSFItemRepo>(kResident, capItem(kResident)).kept);
         ghost = TestInternals::getGhostData<GDSFItemRepo>(kResident);
         REQUIRE(ghost.has_value());
         CHECK(ghost->access_count == kAccess - 2);
+        CHECK(map.find(kResident).tagged.bits == held_ghost);
 
         // A key the L1 holds nothing of: nothing (a ghost counts reads).
         const long keys = TestInternals::totalEntityCacheEntries<GDSFItemRepo>();
@@ -2461,8 +2511,9 @@ TEST_CASE("GDSF - at the cap, stores are refused, whatever their score",
         CHECK_FALSE(TestInternals::storeUnviewed<GDSFItemRepo>(kFresh, capItem(kFresh)));
         const auto after = L1Ledger::read();
         // Held as before: the refused copies freed, the evicted one moved
-        // from the cache to transit (the ghosts' slots aside).
-        CHECK(after.held - before.held < static_cast<int64_t>(entry / 2));
+        // from the cache to transit (the ghost it leaves aside: its block).
+        using Map = TestInternals::EntityMap<GDSFItemRepo>;
+        CHECK(after.held - before.held < static_cast<int64_t>(entry / 2 + Map::ghostBlockBytes()));
         CHECK(after.transit - before.transit >= static_cast<int64_t>(entry));
         CHECK(after.transit - before.transit < static_cast<int64_t>(entry + entry / 2));
         CHECK(TestInternals::isGhostEntry<GDSFItemRepo>(kResident));
@@ -4184,11 +4235,12 @@ TEST_CASE("Entry bytes - one count per entry, stored or recomputed",
         size_t entry_bytes = *TestInternals::entityEntryBytes<GDSFNoTTLRepo>(id);
         using Tier = TestInternals::EntityTier<GDSFNoTTLRepo>;
 
-        // Kept: the histogram records what evicting the entry would free.
+        // Kept: the histogram records what evicting the entry by its score
+        // would free, the entry less the block of the ghost it would leave.
         TestInternals::setThreshold(0.0f);
         REQUIRE(TestInternals::buildingHistogramBytes() == 0);
         sweepAllAndWait<GDSFNoTTLRepo>();
-        CHECK(TestInternals::buildingHistogramBytes() == entry_bytes);
+        CHECK(TestInternals::buildingHistogramBytes() == entry_bytes - Tier::Map::ghostBlockBytes());
         REQUIRE(TestInternals::entityEntryBytes<GDSFNoTTLRepo>(id).has_value());
 
         // Evicted: the ghost left behind weighs what admission weighed.
@@ -4218,6 +4270,27 @@ TEST_CASE("Entry bytes - one count per entry, stored or recomputed",
         // Before the entry exists, its pool block weighs the class of its size.
         CHECK(Map::entryBytes(*v)
               == blockBytes(Map::kEntryOverhead + sizeof(TestItemEntity)) + heapBytes(*v));
+        resetRepos<GDSFGhostRepo>();
+    }
+
+    SECTION("[entry-bytes] a ghost that goes frees its slot and its block") {
+        resetRepos<GDSFGhostRepo>();
+        TestInternals::seedAvgConstructionTime<GDSFGhostRepo>(10.0f);
+        TestInternals::setThreshold(100.0f);  // every candidate is ghosted
+        TestInternals::startAgingNow<GDSFGhostRepo>();
+
+        auto id = insertTestItem(kLong, 1, kLong);
+        REQUIRE(sync(GDSFGhostRepo::find(id)));
+        REQUIRE(TestInternals::getGhostData<GDSFGhostRepo>(id)->access_count == GDSFScoreData::kCountScale);
+
+        // The periods that take a ghost of one access to 0: the sweep drops
+        // it, and records what that frees.
+        TestInternals::advanceActivity(GDSFScoreData::kCountScale);
+        REQUIRE(TestInternals::buildingHistogramBytes() == 0);
+        sweepAllAndWait<GDSFGhostRepo>();
+        REQUIRE_FALSE(TestInternals::isGhostEntry<GDSFGhostRepo>(id));
+        using Map = TestInternals::EntityMap<GDSFGhostRepo>;
+        CHECK(TestInternals::buildingHistogramBytes() == Map::slotBytes(id) + Map::ghostBlockBytes());
         resetRepos<GDSFGhostRepo>();
     }
 }

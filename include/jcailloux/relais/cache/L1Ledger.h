@@ -31,6 +31,7 @@ namespace jcailloux::relais::cache::detail {
 //   - a key parlay keeps behind a pointer, by parlay's node pool: the node's
 //     block and what the key owns;
 //   - each overflow link of the table, by parlay's link pool;
+//   - each ghost's block, by the map's ghost pool;
 //   - each version of the table, by itself: its buckets, its block statuses
 //     and the version object. parlay keeps every version until the map is
 //     cleared, which a ChunkMap never is;
@@ -49,10 +50,10 @@ namespace jcailloux::relais::cache::detail {
 //
 // Part of it is in transit: held, not cached. The values a tier served
 // without storing them (their pool and its retire lists, while they live),
-// and what a sweep gives up (its evictions, the buckets its ghost pass
-// rewrites), from its retire to its release (see ChunkMap::RetiresInTransit),
-// are counted a second time, apart: the bytes the L1 caches are what it holds
-// less what is in transit. A block retired by a write stays counted as cached
+// and what a sweep gives up (its evictions, the ghosts it drops, the buckets
+// its insertions of ghosts rewrite), from its retire to its release (see
+// ChunkMap::RetiresInTransit), are counted a second time, apart: the bytes
+// the L1 caches are what it holds less what is in transit. A block retired by a write stays counted as cached
 // until it is freed: it errs toward more, and a write pays nothing for it.
 // The values served are counted a third time, apart again: the budget's cap
 // bounds what the L1 holds less them (see readAndShare).

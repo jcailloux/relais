@@ -90,7 +90,7 @@ public:
     /// The bytes an entry costs the cache, the denominator of its score: the
     /// entry, and what its key costs the table (Map::slotBytes). A value is
     /// weighed the same when it is admitted, when it is swept, and when it
-    /// waits as a ghost.
+    /// waits as a ghost (GhostBlock::bytes).
     [[nodiscard]] static size_t scoredBytes(const Key& key, size_t entry_bytes) {
         return entry_bytes + Map::slotBytes(key);
     }
@@ -339,18 +339,20 @@ public:
 
             // What the entry would cost (independent of the ghost lookup).
             const uint32_t est_bytes = saturate32(scoredBytes(key, Map::entryBytes(v)));
-            constexpr uint8_t est_flags = 0;
 
             // Scoped: the guard the lookup holds keeps what a concurrent sweep
             // retires allocated, and counted by the L1 ledger, until released.
+            // A ghost counts this access in its block, which the guard keeps
+            // readable though the ghost leaves the table meanwhile: the table
+            // is not written.
             {
-                auto ghost = map_.find(key);
-                has_ghost = ghost && ghost.isGhost();
-                count = (has_ghost ? ghost.ghostCount() : 0) + GDSFScoreData::kCountScale;
-                if (has_ghost) {
-                    map_.update_ghost(key, [count, est_bytes](TaggedEntry te) {
-                        return te.withGhostCount(count).withGhostBytes(est_bytes, est_flags);
-                    });
+                auto found = map_.find(key);
+                count = GDSFScoreData::kCountScale;
+                if (GhostBlock* ghost = found.ghost()) {
+                    has_ghost = true;
+                    count += ghost->count.fetch_add(GDSFScoreData::kCountScale,
+                                                    std::memory_order_relaxed);
+                    ghost->bytes.store(est_bytes, std::memory_order_relaxed);
                 }
             }
 
@@ -360,7 +362,7 @@ public:
             const bool qualifies = score >= policy.threshold();
             if (!qualifies || !policy.takeRoom(est_bytes)) {
                 if (!has_ghost) {
-                    map_.insert_ghost(key, count, est_bytes, est_flags);
+                    map_.insert_ghost(key, count, est_bytes);
                     tickSweep();
                 } else if (qualifies) {
                     tickSweep();
@@ -492,23 +494,20 @@ public:
     // Cleanup
     // =========================================================================
 
-    /// Context passed to cleanup predicates. The ghosts to insert and to
-    /// decay once the chunk is done, each with a copy of its key, are counted
-    /// while held (see LedgerList).
+    /// Context passed to cleanup predicates. The ghosts to insert once the
+    /// chunk is done, each with a copy of its key, are counted while held
+    /// (see LedgerList).
     struct CleanupContext {
         uint32_t now_sec;
         float threshold;
-        struct GhostCandidate { Key key; uint32_t count; uint32_t bytes; uint8_t flags; };
+        struct GhostCandidate { Key key; uint32_t count; uint32_t bytes; };
         using GhostCandidates = LedgerList<GhostCandidate, kHasGDSF>;
         GhostCandidates* ghost_candidates = nullptr;
-        struct GhostDecay { Key key; uint32_t decayed_count; };
-        using GhostDecays = LedgerList<GhostDecay, kHasGDSF>;
-        GhostDecays* ghost_decays = nullptr;
         // The periods of activity since the chunk's last sweep (see ChunkAging).
         Decay decay{};
-        // The bytes of the entry the predicate weighed last, and of what the
-        // scan selected for eviction (GDSFPolicy::recordEvicted), at each
-        // one's own count, as the histogram records it.
+        // What evicting the entry the predicate weighed last frees, and what
+        // the scan selected for eviction frees (GDSFPolicy::recordEvicted),
+        // at each one's own count, as the histogram records it.
         size_t entry_bytes = 0;
         uint64_t evicted = 0;
     };
@@ -541,10 +540,8 @@ public:
                                kHasGDSF ? policy.threshold() : 0.0f};
 
             typename CleanupContext::GhostCandidates candidates;
-            typename CleanupContext::GhostDecays ghost_decays;
             if constexpr (kHasGDSF) {
                 ctx.ghost_candidates = &candidates;
-                ctx.ghost_decays = &ghost_decays;
                 assert(n_chunks <= static_cast<long>(ChunkAging::kChunks));
                 ctx.decay = aging_.sweep(chunk_id);
             }
@@ -574,29 +571,16 @@ public:
                     });
             }
 
-            // Post-sweep: apply ghost decays + insertions. The buckets they
-            // rewrite are retired in transit, as the evictions are. What the
-            // sweep retires is freed by the maintenance thread, a slice at a
-            // time (see GDSFPolicy::releaseOwnRetiredLocked).
+            // Post-sweep: the ghosts of the entries evicted by score. The
+            // buckets their insertions rewrite are retired in transit, as the
+            // evictions are. What the sweep retires is freed by the
+            // maintenance thread, a slice at a time (see
+            // GDSFPolicy::releaseOwnRetiredLocked).
             if constexpr (kHasGDSF) {
                 auto in_transit = map_.retiresInTransit();
                 size_t done = 0;
-                for (auto& gd : ghost_decays) {
-                    {
-                        // update_ghost runs under its caller's guard: during a
-                        // growth, it copies buckets and walks overflow links
-                        // that writers retire meanwhile. One guard per ghost:
-                        // held across the loop, it would hold back the
-                        // reclamation of everything retired meanwhile.
-                        auto guard = epoch::EpochGuard::acquire();
-                        map_.update_ghost(gd.key, [&gd](TaggedEntry te) {
-                            return te.withGhostCount(gd.decayed_count);
-                        });
-                    }
-                    if (++done % Map::kMorselRemovals == 0) GDSFPolicy::betweenMorsels();
-                }
                 for (auto& gc : candidates) {
-                    map_.insert_ghost(gc.key, gc.count, gc.bytes, gc.flags);
+                    map_.insert_ghost(gc.key, gc.count, gc.bytes);
                     if (++done % Map::kMorselRemovals == 0) GDSFPolicy::betweenMorsels();
                 }
             }
@@ -924,9 +908,12 @@ private:
             float avg_cost = avg_cost_us_.load(std::memory_order_relaxed);
             float score = gdsf.computeScore(avg_cost, scored);
 
-            // Histogram: what evicting the entry frees. Its key stays in the
-            // table, as a ghost or a free slot of the bucket array.
-            GDSFPolicy::instance().recordEntry(score, entry_bytes);
+            // Histogram: what evicting the entry by its score frees, the
+            // entry less the block of the ghost it leaves. Its key stays in
+            // the table, as that ghost. Evicted otherwise (expired, or by the
+            // caller's predicate), it leaves no ghost and frees the entry.
+            const size_t freed = entry_bytes - std::min(entry_bytes, Map::ghostBlockBytes());
+            GDSFPolicy::instance().recordEntry(score, freed);
             ctx.entry_bytes = entry_bytes;
 
             // TTL
@@ -937,9 +924,9 @@ private:
             // Score threshold — evicted entries become ghost candidates
             if (score < ctx.threshold) {
                 if (ctx.ghost_candidates) {
-                    ctx.ghost_candidates->push_back({key, old_count,
-                        saturate32(scored), 0});
+                    ctx.ghost_candidates->push_back({key, old_count, saturate32(scored)});
                 }
+                ctx.entry_bytes = freed;
                 return true;
             }
 
@@ -951,21 +938,23 @@ private:
         }
     }
 
-    /// Ghost cleanup: decay or remove, as an entry decays. The ghosts whose
-    /// count decayed are collected for post-sweep update.
+    /// Ghost cleanup: its count decays in its block, as an entry's in its
+    /// own, under the scan's guard; a ghost decayed to 0 is removed, which
+    /// frees its key's slot and its block. A miss that raises the count
+    /// between the read and the store is lost to the decay, as a hit may be
+    /// to an entry's.
     bool ghostCleanupPred(const Key& key, TaggedEntry te,
                            CleanupContext& ctx) {
-        const uint32_t count = te.ghostCount();
+        GhostBlock* ghost = te.asGhost();
+        const uint32_t count = ghost->count.load(std::memory_order_relaxed);
         const uint32_t decayed = ctx.decay.apply(count);
         if (decayed == 0) {
-            const size_t bytes = Map::slotBytes(key);
+            const size_t bytes = Map::slotBytes(key) + Map::ghostBlockBytes();
             GDSFPolicy::instance().recordEntry(0.0f, bytes);
             ctx.evicted += bytes;
             return true;
         }
-        if (decayed != count && ctx.ghost_decays) {
-            ctx.ghost_decays->push_back({key, decayed});
-        }
+        if (decayed != count) ghost->count.store(decayed, std::memory_order_relaxed);
         return false;
     }
 };

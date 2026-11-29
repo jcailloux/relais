@@ -6,12 +6,15 @@
  * The contract under test:
  *   - remove_if tests and removes in one step: a failing predicate leaves the
  *     entry in place (same entry, still counted), a ghost is never removed;
- *   - update_ghost on an absent key leaves no placeholder behind;
+ *   - a ghost lives in a block of its own: its count changes there, the table
+ *     untouched; the block stays readable under a guard taken before the
+ *     ghost left the table;
  *   - with GDSF metadata, an upsert takes over the count of the key's previous
  *     entry, or of its ghost, less a write's penalty, down to 0; a key with
  *     neither keeps the count it is given;
- *   - size() counts the real entries only, whatever sequence of ghost, real
- *     and placeholder states a key goes through, including under concurrency;
+ *   - size() counts the real entries only, whatever sequence of ghost and real
+ *     states a key goes through, including under concurrency, where a scan
+ *     sees nothing but entries and ghosts;
  *   - a scan visits the keys of the range it computed, each once, though the
  *     table grows between that computation and its reads: a chunk scan its
  *     chunk's keys (a prefix of their hash) and no other, a whole-table scan
@@ -111,8 +114,12 @@ auto ownedBy(int owner) {
     return [owner](const Map::EntryHeader* h) { return valueOf(h) == owner; };
 }
 
-TaggedEntry bumpGhost(TaggedEntry g) {
-    return TaggedEntry::fromGhost(g.ghostCount() + 1, g.ghostBytes(), g.ghostFlags());
+/// What a miss does to a key's ghost: one more access, counted in its block,
+/// if the key holds a ghost.
+template<typename M>
+void raiseGhost(M& map, int64_t k) {
+    auto r = map.find(k);
+    if (auto* ghost = r.ghost()) ghost->count.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -137,7 +144,7 @@ TEST_CASE("ChunkMap - remove_if removes only when the predicate holds", "[chunkm
 
 TEST_CASE("ChunkMap - remove_if never removes a ghost", "[chunkmap]") {
     static Map map;
-    REQUIRE(map.insert_ghost(1, 1, 64, 0));
+    REQUIRE(map.insert_ghost(1, 1, 64));
     bool called = false;
     CHECK_FALSE(map.remove_if(1, [&](const Map::EntryHeader*) { return called = true; }));
     CHECK_FALSE(called);
@@ -145,15 +152,34 @@ TEST_CASE("ChunkMap - remove_if never removes a ghost", "[chunkmap]") {
     CHECK(map.size() == 0);
 }
 
-TEST_CASE("ChunkMap - update_ghost leaves no placeholder on an absent key", "[chunkmap]") {
+TEST_CASE("ChunkMap - a ghost changes in its block, which outlives it under a guard",
+          "[chunkmap]") {
     static Map map;
-    map.update_ghost(1, bumpGhost);
-    CHECK_FALSE(map.find(1));
-    CHECK(map.totalEntries() == 0);
+    REQUIRE(map.insert_ghost(1, 3, 64));
+    CHECK_FALSE(map.insert_ghost(1, 9, 99));   // the key holds a ghost: kept as it is
+    auto held = map.find(1);
+    REQUIRE(held.isGhost());
+    CHECK(held.ghostCount() == 3);
+    CHECK(held.ghostBytes() == 64);
 
-    REQUIRE(map.insert_ghost(2, 1, 64, 0));
-    map.update_ghost(2, bumpGhost);
-    CHECK(map.find(2).ghostCount() == 2);
+    // A miss counts in the block: the table holds the same pointer.
+    raiseGhost(map, 1);
+    CHECK(map.find(1).tagged.bits == held.tagged.bits);
+    CHECK(held.ghostCount() == 4);
+
+    // Gone from the table, its block stays readable under the guard taken
+    // before (ASan builds catch a read of a freed block); freed once the
+    // guard is released and the epoch moves on (test_ledger counts it).
+    REQUIRE(map.remove(1));
+    CHECK_FALSE(map.find(1));
+    CHECK(held.ghost()->count.load() == 4);
+    held = {};
+    relais_test::TestInternals::reclaimRetired(map);
+
+    // A key that holds an entry gets no ghost.
+    map.upsert(2, 20);
+    CHECK_FALSE(map.insert_ghost(2, 1, 64));
+    CHECK(map.find(2).asReal());
 }
 
 TEST_CASE("ChunkMap - an upsert takes over the count of what it replaces, less a write's penalty",
@@ -177,21 +203,21 @@ TEST_CASE("ChunkMap - an upsert takes over the count of what it replaces, less a
     map.upsert(1, 12, Meta(kAccess));
     CHECK(count(1) == 5 * kAccess - 2);
 
-    REQUIRE(map.insert_ghost(2, 3 * kAccess, 64, 0));
+    REQUIRE(map.insert_ghost(2, 3 * kAccess, 64));
     map.upsert(2, 20, Meta(kAccess));       // over a ghost: its count, less one unit
     CHECK(count(2) == 3 * kAccess - 1);
 
     map.upsert(3, 30, Meta(0));             // down to 0, not below
     map.upsert(3, 31, Meta(kAccess));
     CHECK(count(3) == 0);
-    REQUIRE(map.insert_ghost(4, 0, 64, 0));
+    REQUIRE(map.insert_ghost(4, 0, 64));
     map.upsert(4, 40, Meta(kAccess));
     CHECK(count(4) == 0);
 }
 
 TEST_CASE("ChunkMap - size counts real entries across ghost transitions", "[chunkmap]") {
     static Map map;
-    REQUIRE(map.insert_ghost(1, 1, 64, 0));
+    REQUIRE(map.insert_ghost(1, 1, 64));
     CHECK(map.size() == 0);
     map.upsert(1, 1);              // ghost → real
     CHECK(map.size() == 1);
@@ -201,16 +227,26 @@ TEST_CASE("ChunkMap - size counts real entries across ghost transitions", "[chun
     CHECK(map.size() == 0);
 }
 
-// Threads race every mutation on a few keys. Once they are joined, the live
-// count must match the real entries present, and no empty placeholder may
-// remain. A removal that is not atomic, or a placeholder cleanup that drops a
-// concurrent real entry, breaks one of the two.
+// Threads race every mutation on a few keys, while a scan reads them over and
+// over. Once they are joined, the live count must match the real entries
+// present; meanwhile, the scan must see nothing but entries and ghosts. A
+// removal that is not atomic, or a write of an empty slot, breaks one of the
+// two.
 TEST_CASE("ChunkMap - concurrent mutations keep the live count exact", "[chunkmap][concurrency]") {
     static Map map;
     constexpr int kThreads = 4;
     constexpr int kKeys = 16;
     constexpr int kOps = 20'000;
 
+    std::atomic<bool> done{false};
+    long empty_seen = 0;
+    std::thread scan([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            map.for_each([&](const int64_t&, TaggedEntry te) {
+                if (te.empty()) ++empty_seen;
+            });
+        }
+    });
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([t] {
@@ -223,13 +259,16 @@ TEST_CASE("ChunkMap - concurrent mutations keep the live count exact", "[chunkma
                     case 0: map.upsert(k, t); break;
                     case 1: map.remove_if(k, ownedBy(t)); break;
                     case 2: map.remove(k); break;
-                    case 3: map.update_ghost(k, bumpGhost); break;
-                    case 4: map.insert_ghost(k, 1, 64, 0); break;
+                    case 3: raiseGhost(map, k); break;
+                    case 4: map.insert_ghost(k, 1, 64); break;
                 }
             }
         });
     }
     for (auto& th : threads) th.join();
+    done = true;
+    scan.join();
+    CHECK(empty_seen == 0);
 
     long real = 0, present = 0;
     for (int64_t k = 0; k < kKeys; ++k) {
@@ -419,14 +458,14 @@ TEST_CASE("ChunkMap - keys rewritten in place while the table grows are all kept
             });
     }
 
-    SECTION("update_ghost") {
+    SECTION("upsert over a ghost") {
         static Map map;
-        for (int64_t k = 0; k < kKeys; ++k) REQUIRE(map.insert_ghost(k, 1, 64, 0));
+        for (int64_t k = 0; k < kKeys; ++k) REQUIRE(map.insert_ghost(k, 1, 64));
         rewriteWhileGrowing(
-            map, [](int64_t k) { map.update_ghost(k, bumpGhost); },
+            map, [](int64_t k) { map.upsert(k, 1); },
             [](int64_t k) {
                 auto r = map.find(k);
-                return r.isGhost() && r.ghostCount() == 2;
+                return r.asReal() && valueOf(r.asReal()) == 1;
             });
     }
 }

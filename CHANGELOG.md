@@ -104,6 +104,12 @@
   keeps its row only if its score would keep it through the next sweep, as a
   value read from the database. The values served without being cached, until
   they are freed, and the growth of the L1 table are not bounded by it.
+- **L1 ghosts weigh more, and sweep faster** (GDSF builds). A ghost, the
+  count of reads the L1 keeps of a key it does not hold for its admission,
+  takes 8 more bytes under jemalloc and mimalloc, 32 more under glibc,
+  counted in the memory budget: under a budget of a few tens of megabytes,
+  where ghosts can outnumber entries, the cache holds a little less. A sweep
+  through many ghosts runs up to twice as fast.
 
 ### Deprecated
 
@@ -259,6 +265,10 @@
   while others started: a thread that took the number another one gave back,
   the one the L1 tells its threads apart by, read what that thread wrote with
   it without the ordering the C++ memory model requires.
+- **A pass over the L1 cache could crash, rarely** (GDSF builds): a sweep,
+  `sweepAll()`, or the cleanup that follows an uncertain write, when a value
+  read from the database counted a read on a key's ghost as the ghost left
+  the cache.
 
 ## [4.0.0] - 2026-10-22
 

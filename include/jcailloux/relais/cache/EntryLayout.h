@@ -43,7 +43,8 @@ struct PoolBlock { T value; };
 //   - a slot in parlay's table: the key and the entry's tagged pointer side by
 //     side in a bucket when both are trivially copyable; otherwise a pointer
 //     to a node (the key and the tagged pointer) in a block of parlay's node
-//     pool. A ghost takes the slot alone.
+//     pool.
+// A ghost takes the slot, and its GhostBlock in a block of the ghost pool.
 // This describes those blocks, for the bytes an entry is counted at (its own
 // count, the L1 ledger) and the bytes it is scored at (CacheTier).
 
@@ -214,6 +215,17 @@ public:
     /// the bucket is trivially copyable, and a node is counted in its pool.
     static size_t weighLink(const Link&, const void* block, size_t block_size) {
         return relais::detail::blockBytes(block_size, block);
+    }
+
+    /// A ghost's block, read on it: it owns nothing.
+    static size_t weighGhost(const GhostBlock&, const void* block, size_t block_size) {
+        return relais::detail::blockBytes(block_size, block);
+    }
+
+    /// The bytes a ghost takes beside its key's slot: its block, at its class
+    /// (one malloc of sizeof(PoolBlock<GhostBlock>)).
+    [[nodiscard]] static size_t ghostBlockBytes() {
+        return relais::detail::blockBytes(sizeof(PoolBlock<GhostBlock>));
     }
 };
 
