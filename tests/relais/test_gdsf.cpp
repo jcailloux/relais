@@ -43,9 +43,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <forward_list>
+#include <latch>
 #include <limits>
 #include <list>
 #include <map>
@@ -1103,10 +1105,10 @@ TEST_CASE("GDSF - every fill from the database passes the same admission",
         CHECK(TestInternals::listCacheSize<TestArticleListRepo>() == 1);
     }
 
-    SECTION("[admission] over the budget, no path stores its fill") {
+    SECTION("[admission] at the cap, no path stores its fill") {
         TestInternals::setThreshold(0.0f);
         policy.configure({.max_memory = 1});  // no room for anything
-        REQUIRE(policy.isOverBudget());
+        REQUIRE(policy.cappedBytes() >= policy.maxMemory());
 
         readAll();
         CHECK(held() == allHeld(HeldSlot::ghost, kOne));
@@ -1506,7 +1508,7 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
 
     SECTION("[budget] memory the L1 does not hold evicts nothing") {
         // Room for what the L1 caches and 1 MiB more; the process holds far more.
-        policy.configure({.max_memory = static_cast<size_t>(held) + (size_t{1} << 20)});
+        policy.configure({.max_memory = static_cast<size_t>(held) + (size_t{1} << 20), .headroom = 0.0f});
         constexpr size_t kBuffer = size_t{64} << 20;
         auto buffer = std::make_unique<char[]>(kBuffer);
         std::memset(buffer.get(), 1, kBuffer);  // resident, not just reserved
@@ -1514,7 +1516,7 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
 
         for (long i = 0; i < 2 * policy.chunkCount(); ++i) policy.sweepNow();
 
-        CHECK_FALSE(policy.isOverBudget());
+        CHECK_FALSE(policy.isAboveTarget());
         CHECK(policy.threshold() == 0.0f);
         CHECK(GDSFItemRepo::size() == kEntries);
 
@@ -1528,10 +1530,10 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
     SECTION("[budget] the bytes the L1 caches beyond it are evicted") {
         TestInternals::PauseController pause;  // the sweeps here are the test's
         // Room for half the entries: the same cache is now over budget.
-        policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2)});
+        policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2), .headroom = 0.0f});
 
         policy.sweepNow();  // reads the ledger; an empty histogram evicts nothing
-        CHECK(policy.isOverBudget());
+        CHECK(policy.isAboveTarget());
 
         // A miss over budget is ghosted, not admitted.
         auto id = insertTestItem("budget_ghosted", 99);
@@ -1551,24 +1553,19 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
         // drop sweeps).
         constexpr int64_t kHot = -1;  // no row has it
         const auto hot = makeTestItem("budget_hot", 0, "", true, kHot);
-        auto writeCycle = [&] {
+        auto writeCycle = [&](size_t writes) {
             {
                 TestInternals::HoldSweepExclusion hold;
-                for (size_t i = 0; i < TestInternals::sweepCycleTicks(); ++i)
+                for (size_t i = 0; i < writes; ++i)
                     TestInternals::putInCache<GDSFItemRepo>(kHot, hot);
             }
             awaitSweeps();
         };
+        const size_t cycle = TestInternals::sweepCycleTicks();
         // What the sweeps evicted and what the writes replaced, freed after
         // each cycle: a retire list holds a cycle's retires at most.
         auto freeRetired = [] {
             TestInternals::freeRetired(TestInternals::entityMapOf<GDSFItemRepo>());
-        };
-        auto writeCycles = [&](int cycles) {
-            for (int cycle = 0; cycle < cycles; ++cycle) {
-                writeCycle();
-                freeRetired();
-            }
         };
 
         // Under the budget, the load evicts nothing. The retire lists it fills
@@ -1581,7 +1578,7 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
         // cycle's list aside (two would free both, and the second cycle would
         // refill the first list); freeing the lists advances the epoch too.
         TestInternals::PauseAdvancer still;
-        writeCycle();
+        writeCycle(cycle);
         // One move: a reader of another thread may hold it back a moment.
         bool moved = false;
         for (int i = 0; i < 1000 && !moved; ++i) {
@@ -1589,16 +1586,23 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
             if (!moved) std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
         REQUIRE(moved);
-        writeCycle();
+        writeCycle(cycle);
         freeRetired();
         REQUIRE(GDSFItemRepo::size() == kEntries + 1);
         const int64_t loaded = cached();
 
         // Over budget by a quarter of the entries: the same load brings the L1
         // back under it. An evicted entry leaves a ghost, which costs less.
+        // At the cap, a write is refused: its copy is not kept, the one it
+        // replaces is evicted, and a refused copy over a resident one retires
+        // both. Half cycles: the lists, which keep the arrays a cycle filled,
+        // hold no more.
         const auto budget = static_cast<size_t>(loaded - (held - base) / 4);
-        policy.configure({.max_memory = budget});
-        writeCycles(4);
+        policy.configure({.max_memory = budget, .headroom = 0.0f});
+        for (int half = 0; half < 8; ++half) {
+            writeCycle(cycle / 2);
+            freeRetired();
+        }
         CHECK(GDSFItemRepo::size() < kEntries);
         CHECK(cached() < static_cast<int64_t>(budget));
     }
@@ -1606,9 +1610,9 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
     SECTION("[budget] the cached bytes are read again at each decision, sweep or not") {
         {
             TestInternals::PauseController pause;  // no sweep for the budget yet
-            policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2)});
+            policy.configure({.max_memory = static_cast<size_t>(base + (held - base) / 2), .headroom = 0.0f});
             policy.sweepNow();  // reads the ledger; an empty histogram evicts nothing
-            REQUIRE(policy.isOverBudget());
+            REQUIRE(policy.isAboveTarget());
 
             // The cache empties, behind the sweeps' back.
             {
@@ -1617,13 +1621,13 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
                 TestInternals::clearEntityCachePools<GDSFItemRepo>();
             }
             REQUIRE(cached() < base + (held - base) / 2);
-            REQUIRE(policy.isOverBudget());
+            REQUIRE(policy.isAboveTarget());
         }
         // The maintenance thread reads it at its next decision.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (policy.isOverBudget() && std::chrono::steady_clock::now() < deadline)
+        while (policy.isAboveTarget() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
-        CHECK_FALSE(policy.isOverBudget());
+        CHECK_FALSE(policy.isAboveTarget());
     }
 
     SECTION("[budget] a sweep reads the cached bytes as it starts and as it ends") {
@@ -1644,7 +1648,7 @@ TEST_CASE("GDSF - the budget bounds the bytes the L1 caches, not the process",
         REQUIRE(TestInternals::budgetCacheBytes() == static_cast<uint64_t>(before));
 
         // Room for half of them: over budget only on what the sweep reads as it starts.
-        policy.configure({.max_memory = static_cast<size_t>(before + (after - before) / 2)});
+        policy.configure({.max_memory = static_cast<size_t>(before + (after - before) / 2), .headroom = 0.0f});
         policy.sweepNow();
         CHECK(policy.threshold() > 0.0f);
         // What it evicted is out of what it reads as it ends.
@@ -1695,7 +1699,7 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
     // Over budget by a quarter of a chunk (entries and the table's growth):
     // one sweep's eviction brings the cache back under it.
     const uint64_t chunk = (full - empty) / static_cast<uint64_t>(policy.chunkCount());
-    policy.configure({.max_memory = static_cast<size_t>(full - chunk / 4)});
+    policy.configure({.max_memory = static_cast<size_t>(full - chunk / 4), .headroom = 0.0f});
 
     {
         // A reader holds the epoch through every sweep: nothing they evict is
@@ -1705,7 +1709,7 @@ TEST_CASE("GDSF - what a sweep evicts leaves the budget's count before it is fre
         policy.sweepNow();
         const size_t kept = GDSFItemRepo::size();
         REQUIRE(kept < static_cast<size_t>(kEntries));
-        CHECK_FALSE(policy.isOverBudget());
+        CHECK_FALSE(policy.isAboveTarget());
         // What it evicted, at each entry's own count: no more than was cached.
         CHECK(TestInternals::lastSweepEvicted() > 0);
         CHECK(TestInternals::lastSweepEvicted() <= full - empty);
@@ -1760,7 +1764,7 @@ TEST_CASE("GDSF - over the budget, the L1 goes back under it with no tick",
     // for a sweep (a load of hits alone).
     const uint64_t ticks = TestInternals::sweepTicks();
     const auto budget = static_cast<int64_t>(base + (held - base) / 2);
-    policy.configure({.max_memory = static_cast<size_t>(budget)});
+    policy.configure({.max_memory = static_cast<size_t>(budget), .headroom = 0.0f});
 
     // Within it as the maintenance thread leaves it: the ghosts of a sweep go
     // in after its entries go out, and a reading in between can be within it.
@@ -1865,7 +1869,8 @@ TEST_CASE("GDSF - a sweep under pressure aims past the overshoot by what comes i
     // scores only.
     constexpr uint64_t kOver = 64;
     policy.refreshCacheBytes();
-    policy.configure({.max_memory = static_cast<size_t>(TestInternals::budgetCacheBytes() - kOver)});
+    policy.configure({.max_memory = static_cast<size_t>(TestInternals::budgetCacheBytes() - kOver),
+                      .headroom = 0.0f});
     const float nuclear = std::numeric_limits<float>::infinity();
     REQUIRE(policy.persistentHistogram().thresholdForBytes(kOver) < nuclear);
 
@@ -2079,6 +2084,481 @@ TEST_CASE("GDSF - a forced pass is excluded from a concurrent sweep",
     }
 
     resetAllTestRepos();
+}
+
+
+// #############################################################################
+//
+//  19d. GDSF - the budget is a cap
+//
+// #############################################################################
+//
+// The budget caps the bytes the L1 holds, cache and transit: a store takes
+// room from its thread's share of what is left under the cap, or is refused.
+// The sweeps hold what it caches a headroom below; above that target, a
+// write keeps its copy only if its score reaches the threshold.
+
+namespace {
+
+/// An item written, not read: every one of them weighs the same (a name of
+/// the same length, held inline).
+TestItemEntity capItem(int64_t id) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "cap_%06lld", static_cast<long long>(id % 1000000));
+    return makeTestItem(name, 0, "", true, id);
+}
+
+/// The room a store of capItem takes under the cap: its entry and its key's
+/// part of the table, as the gate weighs them.
+size_t capItemRoom() {
+    constexpr int64_t kProbe = 999999;
+    TestInternals::putInCache<GDSFItemRepo>(kProbe, capItem(kProbe));
+    const auto bytes = TestInternals::entityEntryBytes<GDSFItemRepo>(kProbe);
+    REQUIRE(bytes.has_value());
+    TestInternals::evict<GDSFItemRepo>(kProbe);
+    return TestInternals::EntityTier<GDSFItemRepo>::scoredBytes(kProbe, *bytes);
+}
+
+struct RestoreTestBudget {
+    ~RestoreTestBudget() {
+        GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory});
+        TestInternals::setThreshold(0.0f);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("GDSF - the sweeps hold the cache a headroom below the cap",
+          "[gdsf][budget][headroom]")
+{
+    using jcailloux::relais::cache::detail::sweepTarget;
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+
+    SECTION("[headroom] the target is the budget less its headroom, clamped to [0, 0.5]") {
+        CHECK(sweepTarget(1000000, 0.03f) == 970000);
+        CHECK(sweepTarget(1000000, 0.0f) == 1000000);
+        CHECK(sweepTarget(1000000, 0.9f) == 500000);
+        CHECK(sweepTarget(1000000, -1.0f) == 1000000);
+        CHECK(sweepTarget(1000000, std::numeric_limits<float>::quiet_NaN()) == 1000000);
+        CHECK(sweepTarget(0, 0.03f) == 0);
+    }
+
+    SECTION("[headroom] above the target, under the cap: the sweeps evict down to the target") {
+        auto& policy = GDSFPolicy::instance();
+        resetAllTestRepos();
+        RestoreTestBudget restore;
+        auto cached = [] { return L1Ledger::read().cached(); };
+
+        constexpr int64_t kEntries = 64;
+        const int64_t base = cached();
+        for (int64_t i = 1; i <= kEntries; ++i) TestInternals::putInCache<GDSFItemRepo>(i, capItem(i));
+        REQUIRE(GDSFItemRepo::size() == static_cast<size_t>(kEntries));
+        const int64_t held = cached();
+
+        // A target at half the entries, a quarter of the budget below it:
+        // the cache sits between the two.
+        const auto target = static_cast<size_t>(base + (held - base) / 2);
+        const size_t budget = target * 4 / 3;
+        REQUIRE(budget > static_cast<size_t>(held));
+        policy.configure({.max_memory = budget, .headroom = 0.25f});
+        REQUIRE(policy.sweepTarget() == sweepTarget(budget, 0.25f));
+        REQUIRE(policy.sweepTarget() <= target);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (cached() > static_cast<int64_t>(policy.sweepTarget())
+               && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        CHECK(cached() <= static_cast<int64_t>(policy.sweepTarget()));
+        CHECK(GDSFItemRepo::size() < static_cast<size_t>(kEntries));
+
+        resetAllTestRepos();
+    }
+}
+
+TEST_CASE("GDSF - at the cap, stores are refused, whatever their score",
+          "[gdsf][budget][cap]")
+{
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+    constexpr uint32_t kAccess = GDSFScoreData::kCountScale;
+
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+    const size_t room = capItemRoom();
+
+    SECTION("[cap] the stores take no more than the room shared out, the sweeps held back") {
+        // Room for 16 items. No share is given out again while the sweeps
+        // are held back: every store comes out of this one. Four writers,
+        // one repository each (one cap for all): no two write the same
+        // bucket, where parlay's seqlock reads would show under TSan.
+        policy.refreshCacheBytes();
+        policy.configure({.max_memory = policy.cappedBytes() + 16 * room, .headroom = 0.0f});
+        constexpr int kThreads = 4;
+        constexpr int kWrites = 100;
+        std::array<int, kThreads> kept{};
+        std::array<int, kThreads> served{};
+        auto writeAll = [&]<typename Repo>(int t) {
+            return std::thread([t, &kept, &served] {
+                for (int i = 0; i < kWrites; ++i) {
+                    const int64_t id = 10000 + t * kWrites + i;
+                    const auto outcome = TestInternals::storeAsWrite<Repo>(id, capItem(id));
+                    kept[t] += outcome.kept;
+                    served[t] += outcome.served;
+                }
+            });
+        };
+        {
+            TestInternals::HoldSweepExclusion hold;
+            std::array writers{writeAll.template operator()<GDSFItemRepo>(0),
+                               writeAll.template operator()<GDSFItemRepo2>(1),
+                               writeAll.template operator()<GDSFPressureRepo>(2),
+                               writeAll.template operator()<GDSFCoordRepo1>(3)};
+            for (auto& w : writers) w.join();
+        }
+        int kept_all = 0;
+        for (int t = 0; t < kThreads; ++t) {
+            kept_all += kept[t];
+            CHECK(served[t] == kWrites);  // refused or not, the write serves its row
+        }
+        CHECK(kept_all >= 1);
+        CHECK(static_cast<size_t>(kept_all) * room <= 16 * room);
+        CHECK(GDSFItemRepo::size() + GDSFItemRepo2::size() + GDSFPressureRepo::size()
+              + GDSFCoordRepo1::size() == static_cast<size_t>(kept_all));
+    }
+
+    SECTION("[cap] a refused write evicts the copy it replaces, and leaves a ghost with its count, or nothing") {
+        TestInternals::PauseController pause;
+        constexpr int64_t kResident = 1, kFresh = 2;
+        REQUIRE(TestInternals::storeAsWrite<GDSFItemRepo>(kResident, capItem(kResident)).kept);
+        REQUIRE(entryCount<GDSFItemRepo>(kResident) == kAccess);
+
+        policy.configure({.max_memory = 1});  // no room for anything
+        auto outcome = TestInternals::storeAsWrite<GDSFItemRepo>(kResident, capItem(kResident));
+        CHECK_FALSE(outcome.kept);
+        CHECK(outcome.served);
+        auto ghost = TestInternals::getGhostData<GDSFItemRepo>(kResident);
+        REQUIRE(ghost.has_value());
+        CHECK(ghost->access_count == kAccess - 1);  // a write's copy's count
+        CHECK(GDSFItemRepo::size() == 0);
+
+        // Over its ghost: the ghost, less a write's penalty.
+        REQUIRE_FALSE(TestInternals::storeAsWrite<GDSFItemRepo>(kResident, capItem(kResident)).kept);
+        ghost = TestInternals::getGhostData<GDSFItemRepo>(kResident);
+        REQUIRE(ghost.has_value());
+        CHECK(ghost->access_count == kAccess - 2);
+
+        // A key the L1 holds nothing of: nothing (a ghost counts reads).
+        const long keys = TestInternals::totalEntityCacheEntries<GDSFItemRepo>();
+        outcome = TestInternals::storeAsWrite<GDSFItemRepo>(kFresh, capItem(kFresh));
+        CHECK_FALSE(outcome.kept);
+        CHECK(outcome.served);
+        CHECK_FALSE(TestInternals::getGhostData<GDSFItemRepo>(kFresh).has_value());
+        CHECK(TestInternals::totalEntityCacheEntries<GDSFItemRepo>() == keys);
+    }
+
+    SECTION("[cap] an update refused frees its copy at once, and the copy it evicts leaves the cache in transit") {
+        TestInternals::PauseController pause;
+        constexpr int64_t kResident = 4, kFresh = 5;
+        REQUIRE(TestInternals::storeAsWrite<GDSFItemRepo>(kResident, capItem(kResident)).kept);
+        const size_t entry = room - TestInternals::EntityMap<GDSFItemRepo>::slotBytes(kResident);
+        policy.configure({.max_memory = 1});
+        // A reader holds the epoch: nothing retired meanwhile is freed.
+        auto reader = epoch::EpochGuard::acquire();
+        const auto before = L1Ledger::read();
+        CHECK_FALSE(TestInternals::storeUnviewed<GDSFItemRepo>(kResident, capItem(kResident)));
+        CHECK_FALSE(TestInternals::storeUnviewed<GDSFItemRepo>(kFresh, capItem(kFresh)));
+        const auto after = L1Ledger::read();
+        // Held as before: the refused copies freed, the evicted one moved
+        // from the cache to transit (the ghosts' slots aside).
+        CHECK(after.held - before.held < static_cast<int64_t>(entry / 2));
+        CHECK(after.transit - before.transit >= static_cast<int64_t>(entry));
+        CHECK(after.transit - before.transit < static_cast<int64_t>(entry + entry / 2));
+        CHECK(TestInternals::isGhostEntry<GDSFItemRepo>(kResident));
+        CHECK(TestInternals::totalEntityCacheEntries<GDSFItemRepo>() == 1);  // nothing of kFresh
+    }
+
+    SECTION("[cap] the values served without being cached take no room from the stores") {
+        TestInternals::PauseController pause;
+        // Room for 256 items, shared out twice: an equal part holds one.
+        policy.refreshCacheBytes();
+        policy.configure({.max_memory = policy.cappedBytes() + 256 * room, .headroom = 0.0f});
+        policy.refreshCacheBytes();
+        REQUIRE(TestInternals::evenShare() >= room);
+        const uint64_t held = policy.heldBytes(), capped = policy.cappedBytes();
+        {
+            // A reader holds the epoch: the values served stay held, more of
+            // them than the room.
+            auto reader = epoch::EpochGuard::acquire();
+            for (int64_t i = 0; i < 400; ++i) TestInternals::serveUncached<GDSFItemRepo>(capItem(i));
+            policy.refreshCacheBytes();
+            CHECK(policy.heldBytes() >= held + 300 * room);
+            CHECK(policy.cappedBytes() < capped + room);
+            CHECK(TestInternals::storeAsWrite<GDSFItemRepo>(1, capItem(1)).kept);
+        }
+    }
+
+    SECTION("[cap] a refused copy is held in transit until freed, not cached") {
+        TestInternals::PauseController pause;
+        policy.configure({.max_memory = 1});
+        // A reader holds the epoch: nothing retired meanwhile is freed.
+        auto reader = epoch::EpochGuard::acquire();
+        const auto before = L1Ledger::read();
+        REQUIRE_FALSE(TestInternals::storeAsWrite<GDSFItemRepo>(3, capItem(3)).kept);
+        const auto after = L1Ledger::read();
+        // The entry's bytes, without its key's part of the table.
+        const size_t entry = room - TestInternals::EntityMap<GDSFItemRepo>::slotBytes(3);
+        CHECK(after.transit - before.transit >= static_cast<int64_t>(entry));
+        CHECK(after.cached() - before.cached() < static_cast<int64_t>(room / 2));
+    }
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - above the sweeps' target, a write keeps its copy only if its score reaches the threshold",
+          "[gdsf][budget][cap][merge]")
+{
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+    constexpr uint32_t kAccess = GDSFScoreData::kCountScale;
+
+    auto& policy = GDSFPolicy::instance();
+    // The threshold set here stays: no sweep for the budget.
+    TestInternals::PauseController pause;
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+    TestInternals::seedAvgConstructionTime<GDSFItemRepo>(10.0f);
+
+    constexpr int64_t kHot = 1, kCold = 2;
+    TestInternals::putInCache<GDSFItemRepo>(kHot, capItem(kHot));
+    TestInternals::putInCache<GDSFItemRepo>(kCold, capItem(kCold));
+    for (int i = 0; i < 20; ++i) REQUIRE(sync(GDSFItemRepo::find(kHot)));  // hits, in the L1
+    REQUIRE(entryCount<GDSFItemRepo>(kHot) == 21 * kAccess);
+    REQUIRE(entryCount<GDSFItemRepo>(kCold) == kAccess);
+
+    // The threshold at the cold copy's score: its write scores less (its
+    // count less a write's, a period of decay), the hot one's far more.
+    const auto cold_score = TestInternals::getEntityGDSFScore<GDSFItemRepo>(kCold);
+    REQUIRE(cold_score.has_value());
+    TestInternals::setThreshold(*cold_score);
+
+    // The cache above the target (a quarter below what it caches), well
+    // under the cap: room for the stores.
+    const auto cached = static_cast<size_t>(L1Ledger::read().cached());
+    policy.configure({.max_memory = cached * 3 / 2, .headroom = 0.5f});
+    REQUIRE(policy.isAboveTarget());
+
+    SECTION("[cap] a copy scored under the threshold is refused: a ghost keeps its count, its room is given back") {
+        const uint64_t share = TestInternals::shareLeft();
+        const auto outcome = TestInternals::storeAsWrite<GDSFItemRepo>(kCold, capItem(kCold));
+        CHECK_FALSE(outcome.kept);
+        CHECK(outcome.served);
+        auto ghost = TestInternals::getGhostData<GDSFItemRepo>(kCold);
+        REQUIRE(ghost.has_value());
+        CHECK(ghost->access_count == kAccess - 1);
+        CHECK(TestInternals::shareLeft() == share);
+    }
+
+    SECTION("[cap] a copy scored above it is kept, with its count") {
+        CHECK(TestInternals::storeAsWrite<GDSFItemRepo>(kHot, capItem(kHot)).kept);
+        CHECK(entryCount<GDSFItemRepo>(kHot) == 21 * kAccess - 1);
+    }
+
+    SECTION("[cap] under the target, a write keeps its copy whatever its score") {
+        policy.configure({.max_memory = kTestMaxMemory});
+        REQUIRE_FALSE(policy.isAboveTarget());
+        CHECK(TestInternals::storeAsWrite<GDSFItemRepo>(kCold, capItem(kCold)).kept);
+        CHECK(entryCount<GDSFItemRepo>(kCold) == kAccess - 1);
+    }
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - a thread whose share is used up asks for another once, and wakes the maintenance thread once",
+          "[gdsf][budget][cap]")
+{
+    auto& policy = GDSFPolicy::instance();
+    // The decisions share nothing out: the shares stay as configure() left them.
+    TestInternals::PauseController pause;
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+
+    // A store kept first: the share given next counts from a new total.
+    REQUIRE(TestInternals::storeAsWrite<GDSFItemRepo>(1, capItem(1)).kept);
+    policy.configure({.max_memory = 1});  // no room for anything
+    // The maintenance thread woken, then held at the exclusion: it rests
+    // again only once past it, and the flag is the test's until then.
+    TestInternals::HoldSweepExclusion hold;
+    policy.decideNow();
+    while (!TestInternals::controllerAwake()) std::this_thread::yield();
+
+    // Resting: the first refusal wakes it.
+    const uint32_t asked = TestInternals::sharesAsked();
+    TestInternals::lowerAwakeFlag();
+    REQUIRE_FALSE(TestInternals::storeAsWrite<GDSFItemRepo>(2, capItem(2)).kept);
+    CHECK(TestInternals::sharesAsked() == asked + 1);
+
+    // Awake from then on: the threads refused next wake nothing.
+    std::vector<std::thread> others;
+    for (int64_t t = 0; t < 7; ++t) {
+        others.emplace_back([t] {
+            (void)TestInternals::storeAsWrite<GDSFItemRepo>(10 + t, capItem(10 + t));
+        });
+    }
+    for (auto& o : others) o.join();
+    CHECK(TestInternals::sharesAsked() == asked + 1);
+
+    // Resting again, but this thread asked under this share already.
+    TestInternals::lowerAwakeFlag();
+    REQUIRE_FALSE(TestInternals::storeAsWrite<GDSFItemRepo>(3, capItem(3)).kept);
+    CHECK(TestInternals::sharesAsked() == asked + 1);
+}
+
+TEST_CASE("GDSF - a thread whose share is used up gets another soon, though the maintenance thread rests",
+          "[gdsf][budget][cap]")
+{
+    using namespace std::chrono_literals;
+    using L1Ledger = jcailloux::relais::cache::detail::L1Ledger;
+
+    auto& policy = GDSFPolicy::instance();
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+    const size_t room = capItemRoom();
+
+    // Far enough under the target that the maintenance thread decides every
+    // 100 ms, nothing coming in: room for 512 items.
+    const auto cached = static_cast<size_t>(L1Ledger::read().cached());
+    const size_t budget = std::max(cached + 512 * room, cached * 5 / 4);
+    policy.configure({.max_memory = budget, .headroom = 0.0f});
+    std::this_thread::sleep_for(250ms);  // two decisions: it rests
+    // Resting, its flag lowered: a thread whose share is used up wakes it
+    // (it works for microseconds per decision).
+    bool rests = false;
+    for (int i = 0; i < 50 && !rests; ++i) {
+        rests = !TestInternals::controllerAwake();
+        if (!rests) std::this_thread::sleep_for(1ms);
+    }
+    CHECK(rests);
+
+    // A thread stores until refused twice (its first refusal takes from the
+    // reserve), then waits for a new share.
+    std::chrono::steady_clock::duration waited{};
+    bool got = false;
+    std::thread writer([&] {
+        int refusals = 0;
+        for (int64_t id = 1; refusals < 2 && id < 100000; ++id) {
+            if (!TestInternals::storeAsWrite<GDSFItemRepo>(id, capItem(id)).kept) ++refusals;
+        }
+        const auto refused_at = std::chrono::steady_clock::now();
+        while (TestInternals::shareLeft() == 0 && std::chrono::steady_clock::now() - refused_at < 1s)
+            std::this_thread::sleep_for(100us);
+        got = TestInternals::shareLeft() > 0;
+        waited = std::chrono::steady_clock::now() - refused_at;
+    });
+    writer.join();
+    CHECK(got);
+    CHECK(waited < 50ms);  // woken: not at its next decision
+
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - the room is shared out between the threads by what each asked for",
+          "[gdsf][budget][cap]")
+{
+    auto& policy = GDSFPolicy::instance();
+    TestInternals::PauseController pause;  // the shares here are the test's
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+    policy.refreshCacheBytes();
+    const size_t budget = policy.cappedBytes() + (size_t{64} << 20);
+    policy.configure({.max_memory = budget, .headroom = 0.0f});
+
+    // Two threads, one asking for ten times what the other asks for.
+    std::latch started{3}, shared{1}, asked{3}, reshared{1};
+    std::atomic<uint64_t> left_a{0}, left_b{0};
+    auto worker = [&](int kib, std::atomic<uint64_t>& left) {
+        return std::thread([&, kib] {
+            (void)TestInternals::shareLeft();  // a line before the first share
+            started.count_down();
+            shared.wait();
+            for (int i = 0; i < kib; ++i) (void)policy.takeRoom(1024);
+            asked.count_down();
+            reshared.wait();
+            left.store(TestInternals::shareLeft());
+        });
+    };
+    std::thread a = worker(1000, left_a);
+    std::thread b = worker(100, left_b);
+    started.arrive_and_wait();
+    policy.refreshCacheBytes();  // the first share sees both
+    shared.count_down();
+    asked.arrive_and_wait();
+    policy.refreshCacheBytes();  // the second weighs what each asked for since
+    const uint64_t room = budget - policy.cappedBytes();
+    const uint64_t even = TestInternals::evenShare();
+    const uint64_t main_left = TestInternals::shareLeft();
+    reshared.count_down();
+    a.join();
+    b.join();
+
+    // The thread that asked for nothing since has the equal part alone.
+    CHECK(main_left == even);
+    REQUIRE(left_a.load() > even);
+    REQUIRE(left_b.load() > even);
+    CHECK(left_a.load() - even > 5 * (left_b.load() - even));
+    // The shares and the reserve add up to the room at most.
+    CHECK(left_a.load() + left_b.load() + main_left + TestInternals::shareReserve() <= room);
+}
+
+TEST_CASE("GDSF - a thread's first refusal takes an equal part from the reserve",
+          "[gdsf][budget][cap]")
+{
+    auto& policy = GDSFPolicy::instance();
+    TestInternals::PauseController pause;  // the shares here are the test's
+    resetAllTestRepos();
+    RestoreTestBudget restore;
+    const size_t room = capItemRoom();
+
+    // Threads enough that an equal part of the room below holds no item:
+    // each takes its line, and keeps it until the end.
+    constexpr int kLines = 16;
+    std::latch lined{kLines + 1}, done{1};
+    std::vector<std::thread> liners;
+    for (int i = 0; i < kLines; ++i) {
+        liners.emplace_back([&] {
+            (void)TestInternals::shareLeft();
+            lined.count_down();
+            done.wait();
+        });
+    }
+    lined.arrive_and_wait();
+    struct Release {
+        std::latch& done;
+        std::vector<std::thread>& liners;
+        ~Release() {
+            done.count_down();
+            for (auto& l : liners) l.join();
+        }
+    } release{done, liners};
+
+    // Room for 8 items: one in the reserve, the rest in parts too small for
+    // one. Shared out twice: none asked for anything since the first.
+    policy.refreshCacheBytes();
+    policy.configure({.max_memory = policy.cappedBytes() + 8 * room, .headroom = 0.0f});
+    policy.refreshCacheBytes();
+    REQUIRE(TestInternals::evenShare() < room);
+    const uint64_t reserve = TestInternals::shareReserve();
+    REQUIRE(reserve >= room);
+
+    // A thread as one the share did not see: its part, if any, holds no item.
+    std::array<bool, 2> kept{};
+    std::thread fresh([&kept] {
+        kept[0] = TestInternals::storeAsWrite<GDSFItemRepo>(1, capItem(1)).kept;
+        kept[1] = TestInternals::storeAsWrite<GDSFItemRepo>(2, capItem(2)).kept;
+    });
+    fresh.join();
+    CHECK(kept[0]);        // from the reserve
+    CHECK_FALSE(kept[1]);  // once per thread: the second asks, and waits for a share
+    CHECK(TestInternals::shareReserve() == reserve - room);
 }
 
 

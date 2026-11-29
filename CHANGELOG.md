@@ -90,6 +90,17 @@
   once**, as coroutines do that keep a view across a round trip to the
   database: each view those threads opened delayed the reads of all the
   others.
+- **The L1 memory budget is now a cap** (`RELAIS_L1_MAX_MEMORY`, GDSF builds):
+  the bytes the L1 holds, its cache and what it let go of but has not freed
+  yet, stay under it. Bursts of writes took the L1 past it, and so did what
+  writes replaced while a reader held a view for long. At the cap, a value
+  read from the database is returned without being cached, and a write's row
+  is not kept in L1, its previous copy evicted. The sweeps keep the cache a
+  headroom under the budget, 3 % by default (`GDSFConfig::headroom`): **for
+  the same budget, the cache holds a little less**. Above that level, a write
+  keeps its row only if its score would keep it through the next sweep, as a
+  value read from the database. The values served without being cached, until
+  they are freed, and the growth of the L1 table are not bounded by it.
 
 ### Deprecated
 

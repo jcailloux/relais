@@ -55,6 +55,10 @@ struct GDSFConfig {
     float histogram_alpha = 0.3f;            // EMA smoothing for histogram merges
     size_t max_memory = 0;                   // L1 memory budget in bytes (0 = from env / unlimited)
     long chunk_count = 8;                    // number of chunks for all ChunkMaps (uniform)
+    // The part of the budget the sweeps keep free: they evict down to
+    // max_memory × (1 − headroom); the stores fill the rest, up to the cap
+    // (see GDSFPolicy::takeRoom). Clamped to [0, 0.5].
+    float headroom = 0.03f;
 };
 
 namespace detail {
@@ -290,21 +294,28 @@ struct RepoRegistryEntry {
     return {};
 }
 
+/// The level the sweeps hold the bytes the L1 caches at: the budget, less its
+/// headroom (GDSFConfig::headroom, clamped to [0, 0.5]). 0 without a budget.
+[[nodiscard]] inline size_t sweepTarget(size_t budget, float headroom) noexcept {
+    const float h = headroom > 0.0f ? std::min(headroom, 0.5f) : 0.0f;  // NaN: 0
+    return budget - static_cast<size_t>(std::round(static_cast<double>(budget) * static_cast<double>(h)));
+}
+
 /// How long the maintenance thread waits when no sweep is due: 100 ms, and
-/// 10 ms once the bytes the L1 caches reach 90 % of the budget, so that the
-/// pressure is seen soon after it comes. Shorter while bytes come in fast: no
-/// longer than 1/kDecisionInflowFraction of the budget takes to come in at
-/// `inflow` bytes per second, so that so much at most comes in unseen, and
-/// 1 ms at least. A decision costs a few microseconds.
+/// 10 ms once the bytes the L1 caches reach 90 % of the sweeps' target, so
+/// that the pressure is seen soon after it comes. Shorter while bytes come in
+/// fast: no longer than 1/kDecisionInflowFraction of the target takes to come
+/// in at `inflow` bytes per second, so that so much at most comes in unseen,
+/// and 1 ms at least. A decision costs a few microseconds.
 inline constexpr uint64_t kDecisionInflowFraction = 64;
-[[nodiscard]] inline std::chrono::nanoseconds decisionWait(uint64_t cached, size_t budget,
+[[nodiscard]] inline std::chrono::nanoseconds decisionWait(uint64_t cached, size_t target,
                                                            double inflow) noexcept {
     using namespace std::chrono;
     nanoseconds wait = milliseconds{100};
-    if (budget == 0) return wait;
-    if (cached >= budget - budget / 10) wait = milliseconds{10};
+    if (target == 0) return wait;
+    if (cached >= target - target / 10) wait = milliseconds{10};
     if (inflow > 0.0) {
-        const double seconds = static_cast<double>(budget / kDecisionInflowFraction) / inflow;
+        const double seconds = static_cast<double>(target / kDecisionInflowFraction) / inflow;
         if (seconds < duration<double>(wait).count()) {
             wait = std::max<nanoseconds>(duration_cast<nanoseconds>(duration<double>(seconds)),
                                          milliseconds{1});
@@ -314,16 +325,16 @@ inline constexpr uint64_t kDecisionInflowFraction = 64;
 }
 
 /// The bytes a sweep under pressure aims to evict: those cached beyond the
-/// budget, and what comes in at `inflow` bytes per second over `horizon`
-/// seconds, the time a sweep takes. The next measure comes after the sweep:
-/// aiming at the overshoot alone, it would find what came in meanwhile over
-/// the budget again. 0 under the budget.
-[[nodiscard]] inline uint64_t evictionTarget(uint64_t cached, size_t budget,
+/// sweeps' target, and what comes in at `inflow` bytes per second over
+/// `horizon` seconds, the time a sweep takes. The next measure comes after the
+/// sweep: aiming at the overshoot alone, it would find what came in meanwhile
+/// over the target again. 0 under the target.
+[[nodiscard]] inline uint64_t evictionTarget(uint64_t cached, size_t target,
                                              double inflow, double horizon) noexcept {
-    if (budget == 0 || cached <= budget) return 0;
+    if (target == 0 || cached <= target) return 0;
     // Bounded: past it, the threshold evicts the whole chunk all the same.
     const double coming = inflow > 0.0 && horizon > 0.0 ? std::min(inflow * horizon, 1e18) : 0.0;
-    return cached - budget + static_cast<uint64_t>(coming);
+    return cached - target + static_cast<uint64_t>(coming);
 }
 
 /// The rate at which bytes come into the L1, in bytes per second: what the
@@ -389,6 +400,14 @@ private:
 // decideLocked). One sweep at a time for the whole process: sweep_mu_
 // excludes the maintenance thread's sweeps and the forced passes.
 //
+// The budget is a cap on the bytes the L1 holds, its cache and what it let go
+// of, the values it served without storing them aside: a store takes room
+// from its thread's share of what is left under it, or is refused (see
+// takeRoom). The sweeps hold what it caches a headroom below the cap
+// (see sweepTarget); above that target, a store keeps its copy only if its
+// score reaches the threshold. The maintenance thread shares the room out at
+// each measure.
+//
 // The epoch advances on relais-clock (see EpochAdvancer): a request that
 // retires a block (a value it replaced, evicted or served uncached) pushes it
 // on its thread's list, and frees a block or two of those the epoch moved
@@ -417,11 +436,11 @@ public:
 
     /// The budget's sweeps pause after a cycle of them that evicted no more
     /// than 1/kStallFraction of the overshoot it started with: what is left
-    /// over the budget is not theirs to evict (the table's arrays, what the
+    /// over the target is not theirs to evict (the table's arrays, what the
     /// L1 keeps beside its entries), and sweeping the whole cache again would
     /// find as little. The pause ends as the cached bytes grow past that
     /// fraction again (new bytes, which may be evicted), as the L1 goes back
-    /// under the budget, or at configure(); the activity's sweeps go on
+    /// under the target, or at configure(); the activity's sweeps go on
     /// meanwhile. Only evictions count: what a cycle also frees, the list
     /// trackers' drained modifications, it frees in full, and what comes
     /// after is new bytes, each counted as a tick.
@@ -447,17 +466,21 @@ public:
     }
 
     /// Configure the policy. Call once at startup before any repo access.
-    /// Excluded from the sweeps, which read it.
-    /// The maintenance thread decides at once on the new budget.
+    /// Excluded from the sweeps, which read it. The room under the new
+    /// budget is shared out at once (see refreshCacheBytes), and the
+    /// maintenance thread decides at once on it.
     void configure(const GDSFConfig& cfg) {
         bool budget;
         {
             std::lock_guard exclusion(sweep_mu_);
             config_ = cfg;
             linear_below_ = detail::Decay::linearBelow(cfg.decay_rate);
-            if (cfg.max_memory > 0) max_memory_ = cfg.max_memory;
-            budget = max_memory_ > 0;
+            if (cfg.max_memory > 0) max_memory_.store(cfg.max_memory, std::memory_order_relaxed);
+            const size_t max = max_memory_.load(std::memory_order_relaxed);
+            target_.store(detail::sweepTarget(max, cfg.headroom), std::memory_order_relaxed);
+            budget = max > 0;
             pressure_stalled_ = false;
+            if constexpr (enabled) (void)publish();
         }
         if (budget) warnOfUndercount();
         wake();
@@ -467,7 +490,13 @@ public:
 
     /// Runtime L1 memory budget (bytes). Read once from RELAIS_L1_MAX_MEMORY env
     /// var at construction, overridable via configure(). Returns 0 if unset (no limit).
-    size_t maxMemory() const { return max_memory_; }
+    /// The cap of the bytes the L1 holds, its stores refused at it (see
+    /// takeRoom).
+    size_t maxMemory() const { return max_memory_.load(std::memory_order_relaxed); }
+
+    /// The level the sweeps hold the bytes the L1 caches at: the budget less
+    /// its headroom (see GDSFConfig::headroom). 0 without a budget.
+    size_t sweepTarget() const noexcept { return target_.load(std::memory_order_relaxed); }
 
     /// Warns, once, when the build and the budget do not go together
     /// (detail::budgetPairingWarning). Called as each L1 is built: configure()
@@ -475,50 +504,81 @@ public:
     /// then. Not on any request's path.
     void warnOfUnpairedBudget() {
         if (unpaired_warned_.exchange(true, std::memory_order_relaxed)) return;
-        const std::string_view why = detail::budgetPairingWarning(enabled, max_memory_);
+        const std::string_view why = detail::budgetPairingWarning(enabled, maxMemory());
         if (!why.empty()) RELAIS_LOG_WARN << why;
     }
 
-    /// True when the bytes the L1 caches (+ extra) would exceed the budget:
-    /// cached + admitted_since_refresh + extra ≥ budget. The cached bytes are
-    /// read from the L1 ledger at each refresh (see refreshCacheBytes); what
-    /// was admitted since bridges the gap. Memory the L1 does not hold never
-    /// counts, whatever the allocator; nor does what it holds in transit.
-    /// Pass est_bytes as extra to pre-check that an admission won't overshoot.
-    /// Cost: 2 relaxed loads + add (~2ns). Only called on cache miss path.
-    bool isOverBudget(uint64_t extra = 0) const {
-        if (max_memory_ == 0) return false;
-        return cache_bytes_.load(std::memory_order_relaxed)
-             + admitted_since_refresh_.load(std::memory_order_relaxed)
-             + extra
-             >= max_memory_;
+    /// True when the bytes the L1 caches, as the last refresh read them,
+    /// are above the sweeps' target: the sweeps evict for the budget, and a
+    /// store keeps its copy only if its score reaches the threshold. Memory
+    /// the L1 does not hold never counts, whatever the allocator; nor does
+    /// what it holds in transit. Two relaxed loads.
+    bool isAboveTarget() const noexcept {
+        const size_t target = target_.load(std::memory_order_relaxed);
+        return target > 0 && cache_bytes_.load(std::memory_order_relaxed) > target;
     }
 
-    /// Record admitted bytes.  Called on real L1 insertion only (not ghosts).
-    void recordAdmission(uint32_t est_bytes) {
-        admitted_since_refresh_.fetch_add(est_bytes, std::memory_order_relaxed);
+    /// Takes room for a store of `bytes` under the cap: the budget bounds
+    /// the bytes the L1 holds, its cache and what it let go of and has not
+    /// freed yet, the values it served without storing them aside (see
+    /// L1Ledger::Reading::capped). False when the calling
+    /// thread's share of the room left at the last refresh is used up (see
+    /// L1Ledger::readAndShare): the store is refused, whatever its score. A
+    /// thread's first refusal takes an equal part from the share's reserve
+    /// instead, if it holds enough (see borrow): a thread whose id came after
+    /// the share has no share, and its first store is not refused for it.
+    /// The first refusal since the share asks the maintenance thread for a
+    /// new one, waking it if it rests (see askForShare). True without a
+    /// budget. Two relaxed loads and a store, on the thread's own line.
+    bool takeRoom(uint64_t bytes) noexcept {
+        if (max_memory_.load(std::memory_order_relaxed) == 0) return true;
+        const auto took = detail::L1Ledger::take(bytes);
+        if (took == detail::L1Ledger::Take::taken) return true;
+        return refusedRoom(bytes, took);
     }
 
-    /// Reads the bytes the L1 caches (L1Ledger::read: what it holds, less
-    /// what it holds in transit) into the value the budget compares, and
-    /// restarts the admissions it bridges: the sums hold them. An admission
-    /// under way meanwhile is seen at the next refresh at the latest. The
-    /// maintenance thread reads them so at each decision, and each sweep
-    /// before and after it evicts (see measureLocked). Cost: one cache line
-    /// per thread.
+    /// Gives back the room takeRoom(bytes) took for a store that did not go
+    /// in after all.
+    void giveBackRoom(uint64_t bytes) noexcept {
+        if (max_memory_.load(std::memory_order_relaxed) == 0) return;
+        detail::L1Ledger::giveBack(bytes);
+    }
+
+    /// Reads the bytes the L1 holds and those it caches (L1Ledger: what it
+    /// holds, less what it holds in transit) into the values the budget
+    /// compares, and shares the room left under the cap out between the
+    /// threads (see takeRoom). A store under way meanwhile is seen at the
+    /// next refresh at the latest. The maintenance thread refreshes them so
+    /// at each decision, each sweep before and after it evicts (see
+    /// measureLocked), and about every kRepublishInterval during a long
+    /// sweep. Cost: two walks of one cache line per thread.
     ///
     /// What a sweep evicts leaves the cached bytes as it goes, freed or not:
     /// a reader that holds the epoch delays its release, not the next
-    /// sweep's view, which would evict it a second time.
+    /// sweep's view, which would evict it a second time. It stays held until
+    /// freed: the stores' room waits for its release.
     void refreshCacheBytes() noexcept {
-        if constexpr (enabled) (void)publish(detail::L1Ledger::read());
+        if constexpr (enabled) (void)publish();
     }
 
     /// The bytes the L1 held in transit at the last refresh: what it served
     /// without storing it, and what a sweep evicted that the epoch has not
-    /// freed yet. Held, not cached: the budget does not count them.
+    /// freed yet. Held, not cached: the sweeps do not count them; the cap
+    /// does.
     uint64_t transitBytes() const noexcept {
         return transit_bytes_.load(std::memory_order_relaxed);
+    }
+
+    /// The bytes the L1 held at the last refresh: what it caches and what it
+    /// holds in transit.
+    uint64_t heldBytes() const noexcept {
+        return held_bytes_.load(std::memory_order_relaxed);
+    }
+
+    /// The bytes the cap bounds, at the last refresh: what the L1 held, less
+    /// the values it served without storing them.
+    uint64_t cappedBytes() const noexcept {
+        return capped_bytes_.load(std::memory_order_relaxed);
     }
 
     /// Number of chunks (uniform across all ChunkMaps).
@@ -566,8 +626,8 @@ public:
     /// store, no line shared between cores, no wake-up; the maintenance
     /// thread sums the lines as it decides. Tick sources (see
     /// CacheTier::tickSweep):
-    ///   - Entry stored: a fill admitted from the database, or a write, which
-    ///     the budget does not gate — maintenance sweeps
+    ///   - Entry stored: a fill admitted from the database, or a write,
+    ///     stored or refused — maintenance sweeps
     ///   - New ghost (a fill not admitted, key seen first) — tracking
     ///   - Qualified ghost re-access (over budget, score ≥ threshold) — eviction demand
     ///   - List modification tracked
@@ -719,8 +779,11 @@ public:
 #endif
 
 private:
-    GDSFPolicy() : max_memory_(readMaxMemoryFromEnv()) {
-        if (max_memory_ > 0) warnOfUndercount();
+    GDSFPolicy()
+        : max_memory_(readMaxMemoryFromEnv()),
+          target_(detail::sweepTarget(max_memory_.load(std::memory_order_relaxed),
+                                      GDSFConfig{}.headroom)) {
+        if (maxMemory() > 0) warnOfUndercount();
     }
 
     /// Warns, once, when this allocator leaves the L1 weighing its blocks
@@ -762,7 +825,7 @@ private:
         }
 
         // 3. Compute eviction threshold from the bytes the L1 caches beyond
-        //    the budget, and what comes in while the sweep runs (see
+        //    the sweeps' target, and what comes in while the sweep runs (see
         //    detail::evictionTarget). The histogram records what an eviction
         //    gives back to the ledger (each entry's own count), so the two
         //    are in one unit. The histogram represents one average chunk
@@ -776,7 +839,7 @@ private:
             if constexpr (enabled) {
                 measureLocked(sweep_t0);
                 const uint64_t target = detail::evictionTarget(
-                    cache_bytes_.load(std::memory_order_relaxed), max_memory_,
+                    cache_bytes_.load(std::memory_order_relaxed), sweepTarget(),
                     inflow_.rate(), sweep_seconds_);
                 if (target > 0) threshold = histogram_.thresholdForBytes(target);
             }
@@ -798,7 +861,7 @@ private:
         histogram_.mergeEMA(building_histogram_, config_.histogram_alpha);
 
         // 6. Read the bytes the L1 caches once the evicted entries are gone,
-        //    so isOverBudget() reflects them at once.
+        //    so isAboveTarget() reflects them at once.
         const auto sweep_t1 = std::chrono::steady_clock::now();
         if constexpr (enabled) measureLocked(sweep_t1);
 
@@ -814,10 +877,22 @@ private:
         return sweep_evicted_;
     }
 
-    /// Reads the bytes the L1 caches and those in transit, as
-    /// refreshCacheBytes() does, and returns what it caches.
-    int64_t publish(const detail::L1Ledger::Reading& r) noexcept {
-        admitted_since_refresh_.store(0, std::memory_order_relaxed);
+    /// Reads the bytes the L1 holds, caches and holds in transit, and shares
+    /// the room left under the cap out, as refreshCacheBytes() does; returns
+    /// what it caches. One share at a time (share_mu_): a test refreshes on
+    /// its own thread while the maintenance thread decides. Without room to
+    /// walk the threads (an allocation failed), the shares stay as they were.
+    int64_t publish() noexcept {
+        detail::L1Ledger::Reading r;
+        try {
+            std::lock_guard one_at_a_time(share_mu_);
+            const auto shared = detail::L1Ledger::readAndShare(maxMemory());
+            r = shared.reading;
+            reserve_.even.store(shared.even, std::memory_order_relaxed);
+            reserve_.bytes.store(shared.reserve, std::memory_order_relaxed);
+        } catch (...) {
+            r = detail::L1Ledger::read();
+        }
         // Sums read while other threads allocate and free move: near an
         // empty cache they can read below zero for an instant.
         const int64_t cached = r.cached();
@@ -825,24 +900,81 @@ private:
                            std::memory_order_relaxed);
         transit_bytes_.store(r.transit > 0 ? static_cast<uint64_t>(r.transit) : 0,
                              std::memory_order_relaxed);
+        held_bytes_.store(r.held > 0 ? static_cast<uint64_t>(r.held) : 0,
+                          std::memory_order_relaxed);
+        const int64_t capped = r.capped();
+        capped_bytes_.store(capped > 0 ? static_cast<uint64_t>(capped) : 0,
+                            std::memory_order_relaxed);
         return cached;
     }
 
     /// refreshCacheBytes(), and a measure of the rate at which bytes come in
     /// (see detail::InflowMeter). The caller holds sweep_mu_.
     void measureLocked(std::chrono::steady_clock::time_point now) noexcept {
-        const int64_t cached = publish(detail::L1Ledger::read());
+        const int64_t cached = publish();
         inflow_.measure(cached, std::exchange(evicted_since_measure_, 0), now);
         published_at_ = now;
+    }
+
+    /// takeRoom() past the calling thread's share: the reserve, once per
+    /// thread, then a refusal, which asks for a new share once per share.
+    /// Out of line: the stores that find room pay for none of it.
+    [[gnu::noinline]] bool refusedRoom(uint64_t bytes, detail::L1Ledger::Take took) noexcept {
+        if (borrow(bytes)) return true;
+        if (took == detail::L1Ledger::Take::ask) askForShare();
+        return false;
+    }
+
+    /// Takes room for `bytes` from the share's reserve (see
+    /// L1Ledger::readAndShare), once per thread: an equal part of the last
+    /// share, or `bytes` if more, as long as the reserve holds them. For the
+    /// thread whose id the share did not see: it had no share. A thread that
+    /// used its own share up borrows once in its life, and asks from then on.
+    /// A compare-and-swap on a line the stores never touch otherwise.
+    bool borrow(uint64_t bytes) noexcept {
+        if (borrowed_) return false;
+        borrowed_ = true;
+        const uint64_t wanted = std::max(bytes, reserve_.even.load(std::memory_order_relaxed));
+        uint64_t left = reserve_.bytes.load(std::memory_order_relaxed);
+        uint64_t part;
+        do {
+            if (left < bytes) return false;
+            part = std::min(wanted, left);
+        } while (!reserve_.bytes.compare_exchange_weak(left, left - part, std::memory_order_relaxed));
+        detail::L1Ledger::extend(part);
+        return detail::L1Ledger::take(bytes) == detail::L1Ledger::Take::taken;
+    }
+
+    /// Asks the maintenance thread for a new share of the room under the cap
+    /// (see takeRoom): a thread whose share is used up, once per share. While
+    /// the thread works, it shares the room out again at its next refresh;
+    /// resting, it is woken, once per rest: the first thread to raise the
+    /// flag wakes it, the others read it raised (test, then exchange). A
+    /// refused store that finds it raised costs a relaxed load. A wake-up
+    /// missed as the thread goes to rest waits for its next decision.
+    void askForShare() noexcept {
+        if (awake_.load(std::memory_order_relaxed)
+            || awake_.exchange(true, std::memory_order_relaxed)) {
+            return;
+        }
+        shares_asked_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            wake();
+        } catch (...) {
+            // The lock failed: the thread decides at the end of its wait.
+        }
     }
 
     /// Starts the maintenance thread, under maintenance_mu_, as the first tier
     /// enrolls. The epoch and parlay's pool of thread ids are built first, on
     /// this thread, while that tier is under construction: they outlive every
-    /// enrolled tier, and so the thread, stopped as the first one goes.
+    /// enrolled tier, and so the thread, stopped as the first one goes. The
+    /// room under the cap is shared out first, between the threads that
+    /// already have an id: their stores take room before its first decision.
     void startMaintenance() {
         (void)epoch::internal::get_epoch();
         (void)parlay::num_thread_ids();
+        if constexpr (enabled) (void)publish();
         maintenance_ = std::jthread([this](std::stop_token stop) { serveSweeps(stop); });
     }
 
@@ -852,7 +984,7 @@ private:
         for (long chunk_id = 0; chunk_id < config_.chunk_count; ++chunk_id) {
             removed += sweep_fn(chunk_id);
         }
-        // As a sweep ends: what the pass evicted is seen by isOverBudget() at once.
+        // As a sweep ends: what the pass evicted is seen by isAboveTarget() at once.
         if constexpr (enabled) measureLocked(std::chrono::steady_clock::now());
         return removed;
     }
@@ -860,9 +992,10 @@ private:
     /// The maintenance thread, until stopped: one decision after another
     /// (see decideLocked), each under the exclusion, which a forced pass
     /// waiting for it takes first; between two, the wait the decision asks
-    /// for, which a pass asked for, configure() or a stop request ends
-    /// sooner. Each turn first frees a slice of what its sweeps retired; the
-    /// wait is shorter while its lists hold some (see releaseAt).
+    /// for, which a pass asked for, configure(), a thread whose share of the
+    /// room is used up (see askForShare) or a stop request ends sooner. Each
+    /// turn first frees a slice of what its sweeps retired; the wait is
+    /// shorter while its lists hold some (see releaseAt).
     void serveSweeps(const std::stop_token& stop) {
         runtime::detail::nameThisThread("relais-sweep");
         // Holds parlay's pool of thread ids until the thread ends.
@@ -892,10 +1025,14 @@ private:
                 decide_at = now + wait;
             }
             std::unique_lock lock(passes_mu_);
+            // Lowered under the lock the wake-up takes: a thread that asks
+            // for a share from now on wakes this wait (see askForShare).
+            awake_.store(false, std::memory_order_relaxed);
             if (wake_.wait_until(lock, stop, releaseAt(now, decide_at),
                                  [this] { return wake_asked_ || !pass_queue_.empty(); })) {
                 decide_at = now;  // at once
             }
+            awake_.store(true, std::memory_order_relaxed);
             wake_asked_ = false;
         }
     }
@@ -943,16 +1080,17 @@ private:
             const auto now = std::chrono::steady_clock::now();
             if (now - published_at_ >= kRepublishInterval) {
                 published_at_ = now;
-                (void)publish(detail::L1Ledger::read());
+                (void)publish();
             }
         }
     }
 
     /// One decision, under sweep_mu_:
     ///   1. a pass asked for (see requestPass), which goes first;
-    ///   2. the bytes the L1 caches read again (see measureLocked);
-    ///   3. the budget's pressure: over the budget, a sweep, and the next
-    ///      decision at once, until the L1 is back under it; after a cycle of
+    ///   2. the bytes the L1 caches read again, and the room under the cap
+    ///      shared out (see measureLocked);
+    ///   3. the budget's pressure: above the sweeps' target, a sweep, and the
+    ///      next decision at once, until the L1 is back under it; after a cycle of
     ///      sweeps that evicted almost nothing, a pause until new bytes come
     ///      in (see kStallFraction);
     ///   4. the activity: a sweep per kTicksPerSweep ticks counted since the
@@ -990,11 +1128,11 @@ private:
 
         if (pressure_stalled_) {
             const uint64_t cached = cache_bytes_.load(std::memory_order_relaxed);
-            if (cached <= max_memory_ || cached > pressure_resume_above_) pressure_stalled_ = false;
+            if (cached <= sweepTarget() || cached > pressure_resume_above_) pressure_stalled_ = false;
         }
         if (pressureDue()) {
             if (pressure_sweeps_ == 0) {
-                pressure_overshoot_ = cache_bytes_.load(std::memory_order_relaxed) - max_memory_;
+                pressure_overshoot_ = cache_bytes_.load(std::memory_order_relaxed) - sweepTarget();
             }
             pressure_evicted_ += sweepServing(activity_due, "a sweep under pressure");
             if (++pressure_sweeps_ >= static_cast<uint64_t>(config_.chunk_count)) {
@@ -1013,7 +1151,7 @@ private:
         pressure_evicted_ = 0;
 
         std::chrono::nanoseconds wait = detail::decisionWait(
-            cache_bytes_.load(std::memory_order_relaxed), max_memory_, inflow_.rate());
+            cache_bytes_.load(std::memory_order_relaxed), sweepTarget(), inflow_.rate());
         if (activity_due > 0) {
             if (now - activity_window_ >= kActivityPeriod) {
                 activity_window_ = now;
@@ -1035,8 +1173,7 @@ private:
         if constexpr (!enabled) {
             return false;
         } else {
-            return !pressure_stalled_ && !pausedForTesting() && max_memory_ > 0
-                && cache_bytes_.load(std::memory_order_relaxed) > max_memory_;
+            return !pressure_stalled_ && !pausedForTesting() && isAboveTarget();
         }
     }
 
@@ -1176,12 +1313,15 @@ private:
         }
         decisions_.fetch_add(1, std::memory_order_release);
         decisions_.notify_all();
-        // Registry and max_memory_ intentionally NOT cleared.
+        // Registry, max_memory_ and target_ intentionally NOT cleared.
     }
 
     GDSFConfig config_{};
     uint32_t linear_below_ = detail::Decay::linearBelow(GDSFConfig{}.decay_rate);
-    size_t max_memory_;
+    // The cap, and the sweeps' target (see sweepTarget). Written by configure()
+    // alone; read on the stores' path.
+    std::atomic<size_t> max_memory_;
+    std::atomic<size_t> target_;
     // Set as the first budget is: warnOfUndercount has run.
     std::atomic<bool> undercount_warned_{false};
     // Set as the first L1 is built: warnOfUnpairedBudget has run.
@@ -1222,15 +1362,33 @@ private:
     detail::InflowMeter inflow_{};
     double sweep_seconds_ = 0.0;
 
-    // The bytes the L1 caches and those it holds in transit, as the last
-    // refresh read them from the ledger, and the bytes admitted since (see
-    // refreshCacheBytes). isOverBudget() compares cached + admitted to the
-    // budget.
+    // The bytes the L1 caches, those it holds in transit, those it holds,
+    // and those the cap bounds, as the last refresh read them from the ledger
+    // (see refreshCacheBytes). isAboveTarget() compares what it caches to the
+    // sweeps' target.
     std::atomic<uint64_t> cache_bytes_{0};
     std::atomic<uint64_t> transit_bytes_{0};
-    std::atomic<uint64_t> admitted_since_refresh_{0};
+    std::atomic<uint64_t> held_bytes_{0};
+    std::atomic<uint64_t> capped_bytes_{0};
     // As the last refresh under sweep_mu_ read them (see betweenMorsels).
     std::chrono::steady_clock::time_point published_at_{};
+    // One share of the room under the cap at a time (see publish).
+    std::mutex share_mu_;
+
+    // Raised while the maintenance thread works, lowered as it rests: a
+    // thread whose share is used up wakes it only when it finds it lowered
+    // (see askForShare). Alone on its line: every refused store reads it.
+    alignas(64) std::atomic<bool> awake_{true};
+    // The wake-ups asked so (test-only reading).
+    std::atomic<uint32_t> shares_asked_{0};
+    // What the last share set aside for the threads it did not see, and the
+    // equal part a borrow takes (see borrow).
+    struct alignas(64) Reserve {
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<uint64_t> even{0};
+    } reserve_;
+    // Set as the thread borrows from the reserve, or fails to.
+    static inline thread_local bool borrowed_ = false;
 
     // What the maintenance thread's lists held after its last slice (see
     // releaseOwnRetiredLocked): read and written by that thread alone.

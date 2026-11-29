@@ -187,6 +187,8 @@ public:
         TaggedEntry tagged{};
         epoch::EpochGuard guard;
         bool was_insert = false;
+        // upsert_admitted: the entry did not go in; a ghost took its place.
+        bool was_refused = false;
 
         explicit operator bool() const { return !tagged.empty(); }
 
@@ -307,6 +309,83 @@ public:
             pool_.Retire(static_cast<CacheEntry*>(old->template asReal<EntryHeader>()));
         }
         return {new_te, std::move(guard), inserted};
+    }
+
+    /// upsert(), where `admit` decides, on what the Upsert replaces, whether
+    /// the new entry goes in. admit.room(fresh) is asked once, before the
+    /// Upsert; admit.keeps(merged, fresh), on the new entry's metadata once
+    /// it took over the history of what it replaces, as often as the Upsert
+    /// reads the bucket again (no side effect). Refused (was_refused): a key
+    /// the map holds something of gets a ghost instead, with the count the
+    /// entry would have started from and admit.ghostBytes(fresh), and a real
+    /// entry it replaces leaves the cache as a sweep's eviction does, in
+    /// transit until freed (see RetiresInTransit); a key it holds nothing of
+    /// gets nothing (a ghost counts reads, and a write is none: refused
+    /// writes of new keys would grow the table for nothing). The new entry,
+    /// never published, is retired in transit when `viewed` (the result
+    /// points at it, readable under its guard), or freed at once (an empty
+    /// result): no reader ever saw it. Stored, a real entry it replaces is
+    /// retired as upsert() retires it. A refusal is looked for before the
+    /// Upsert (admit.scores(): it may refuse on the score): a key absent then
+    /// is refused without a write to the table.
+    template<typename Admit>
+    FindResult upsert_admitted(const K& key, const hashed_key& hk, V value, Metadata meta,
+                               Admit& admit, bool viewed)
+        requires (HasGhost)
+    {
+        map_.prefetch_for(hk);
+        auto guard = epoch::EpochGuard::acquire();
+        auto* new_entry = pool_.New(std::move(value), std::move(meta));
+        auto new_te = TaggedEntry::fromReal(static_cast<EntryHeader*>(new_entry));
+        const bool room = admit.room(std::as_const(*new_entry));
+        if ((!room || admit.scores()) && !map_.Find_in_epoch(hk)
+            && (!room || !admit.keeps(std::as_const(new_entry->metadata), std::as_const(*new_entry)))) {
+            return refusedNew(new_entry, new_te, std::move(guard), viewed, nullptr, false);
+        }
+        bool refused = false;
+        TaggedEntry ghost{};
+        auto old = map_.Upsert_in_epoch(hk,
+            [&](std::optional<TaggedEntry> opt) -> TaggedEntry {
+                if (opt) mergeHistory(new_entry->metadata, *opt);
+                refused = !room
+                       || !admit.keeps(std::as_const(new_entry->metadata), std::as_const(*new_entry));
+                if (!refused) return new_te;
+                ghost = TaggedEntry::fromGhost(new_entry->metadata.gdsfData().rawCount(),
+                                               admit.ghostBytes(std::as_const(*new_entry)), 0);
+                return ghost;
+            });
+        const bool inserted = !old.has_value();
+        auto* replaced = old.has_value() && old->isReal()
+            ? static_cast<CacheEntry*>(old->template asReal<EntryHeader>()) : nullptr;
+        if (!refused) {
+            if (!replaced) live_count_.fetch_add(1, std::memory_order_relaxed);
+            if (replaced) pool_.Retire(replaced);
+            return {new_te, std::move(guard), inserted};
+        }
+        if (inserted) {
+            // Gone since the look: nothing is kept of it, its ghost neither
+            // (unless written over meanwhile).
+            map_.Remove_if(key,
+                [ghost](const auto& kv) { return kv.second.bits == ghost.bits; },
+                [](const auto&) { return true; });
+        }
+        if (replaced) live_count_.fetch_sub(1, std::memory_order_relaxed);
+        return refusedNew(new_entry, new_te, std::move(guard), viewed, replaced, inserted);
+    }
+
+    /// The end of a refused upsert_admitted: the real entry it replaced, if
+    /// any, and the new entry if viewed, retired in transit; the new entry
+    /// freed otherwise.
+    FindResult refusedNew(CacheEntry* new_entry, TaggedEntry new_te, epoch::EpochGuard guard,
+                          bool viewed, CacheEntry* replaced, bool inserted) {
+        {
+            auto in_transit = retiresInTransit();
+            if (replaced) pool_.Retire(replaced);
+            if (viewed) pool_.Retire(new_entry);
+        }
+        if (viewed) return {new_te, std::move(guard), inserted, true};
+        pool_.Delete(new_entry);
+        return {TaggedEntry{}, std::move(guard), inserted, true};
     }
 
     /// Insert ghost entry (zero allocation — data encoded inline in TaggedEntry).

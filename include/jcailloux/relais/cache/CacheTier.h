@@ -172,23 +172,95 @@ public:
     // Store / evict
     // =========================================================================
 
-    /// Upsert value + metadata, without admission: the store of a write.
-    /// Returns Hit pointing to the stored entry. With GDSF, the copy takes
-    /// over the count of the key's previous copy, or of its ghost, less a
-    /// write's penalty (see GDSFScoreData::inheritedCount); a key the L1 has
-    /// no trace of starts from `m`'s. Ticks the sweep counter, as a fill
-    /// does: a load that only writes is swept all the same, back under the
-    /// budget and rid of its expired entries. A value read from the database
-    /// goes through admitFill instead.
+    /// Upsert value + metadata: the store of a write. Returns Hit pointing to
+    /// the stored entry. With GDSF, the copy takes over the count of the
+    /// key's previous copy, or of its ghost, less a write's penalty (see
+    /// GDSFScoreData::inheritedCount); a key the L1 has no trace of starts
+    /// from `m`'s. It goes in while the budget lets it (see WriteAdmission):
+    /// refused, a key the L1 held a copy or a ghost of keeps a ghost with
+    /// that count instead, its copy evicted, a key it held nothing of gets
+    /// nothing, and the Hit points at the value uncached (no metadata),
+    /// readable under its guard. Ticks the sweep counter, as a fill does: a
+    /// load that only writes is swept all the same, back under the budget
+    /// and rid of its expired entries. A value read from the database goes
+    /// through admitFill instead.
     Hit store(const Key& key, Value&& v, Metadata m) {
         auto hk = Map::make_key(key);
-        auto r = map_.upsert(hk, std::move(v), std::move(m));
+        auto r = storeEntry(hk, key, std::move(v), std::move(m), /*viewed=*/true);
         auto* ce = r.asReal();
-        // After the store: the sweep this tick may ask for sees the entry.
-        tickSweep();
-        return Hit{&ce->value, &ce->metadata, std::move(r.guard),
-                    Map::get_hash(hk)};
+        return Hit{&ce->value, r.was_refused ? nullptr : &ce->metadata, std::move(r.guard),
+                   Map::get_hash(hk)};
     }
+
+    /// store(), for a write whose caller does not read the row back (an
+    /// update): the same Hit when the copy goes in; refused, an empty Hit,
+    /// and the copy, which no reader ever saw, freed at once. A reader that
+    /// holds the epoch for long holds back none of what such writes refuse.
+    Hit storeUnviewed(const Key& key, Value&& v, Metadata m) {
+        auto hk = Map::make_key(key);
+        auto r = storeEntry(hk, key, std::move(v), std::move(m), /*viewed=*/false);
+        auto* ce = r.asReal();
+        if (!ce) return {};
+        return Hit{&ce->value, &ce->metadata, std::move(r.guard), Map::get_hash(hk)};
+    }
+
+    /// The store of store() and storeUnviewed(): with GDSF, the copy passes
+    /// the write's admission (see ChunkMap::upsert_admitted), and the room
+    /// it took goes back to its thread's share if its score turns it away.
+    typename Map::FindResult storeEntry(const typename Map::hashed_key& hk, const Key& key,
+                                        Value&& v, Metadata m, bool viewed) {
+        if constexpr (kHasGDSF) {
+            WriteAdmission admit{key, GDSFPolicy::instance(), avg_cost_us_.load(std::memory_order_relaxed)};
+            auto r = map_.upsert_admitted(key, hk, std::move(v), std::move(m), admit, viewed);
+            if (r.was_refused && admit.took_room) admit.policy.giveBackRoom(admit.room_bytes);
+            // After the store: the sweep this tick may ask for sees the entry.
+            tickSweep();
+            return r;
+        } else {
+            auto r = map_.upsert(hk, std::move(v), std::move(m));
+            tickSweep();
+            return r;
+        }
+    }
+
+    /// What a write's copy passes to go in (with GDSF): room under the cap,
+    /// taken from the calling thread's share at the entry's bytes and its
+    /// key's (GDSFPolicy::takeRoom); and, while the L1 caches more than the
+    /// sweeps' target, the score it would start from, its count after a
+    /// period of decay, against the eviction threshold, as a fill's. Under
+    /// the target, a write keeps its copy whatever its score. The state is
+    /// read once, as the write starts. Without a budget, nothing to pass:
+    /// the entry's bytes, which it may weigh again on its blocks, are not
+    /// read.
+    struct WriteAdmission {
+        const Key& key;
+        GDSFPolicy& policy;
+        float avg_cost;
+        bool by_score = policy.isAboveTarget();
+        float threshold = by_score ? policy.threshold() : 0.0f;
+        uint64_t room_bytes = 0;  // read by room(), with a budget
+        bool took_room = false;
+
+        bool scores() const { return by_score; }
+        bool room(const typename Map::CacheEntry& fresh) {
+            if (policy.maxMemory() == 0) return true;
+            room_bytes = scoredBytes(key, fresh.bytes());
+            took_room = policy.takeRoom(room_bytes);
+            return took_room;
+        }
+        // Above the target only, a budget set: room() read the bytes.
+        bool keeps(const Metadata& merged, const typename Map::CacheEntry&) const {
+            if (!by_score) return true;
+            const float score = static_cast<float>(merged.gdsfData().rawCount())
+                              * policy.decayRate() * avg_cost
+                              / static_cast<float>(std::max<uint64_t>(room_bytes, 1));
+            return score >= threshold;
+        }
+        // Refused only with a budget: room() read the bytes.
+        uint32_t ghostBytes(const typename Map::CacheEntry&) const {
+            return saturate32(room_bytes);
+        }
+    };
 
     /// Count one addition of memory toward the maintenance sweep, which the
     /// maintenance thread runs on one chunk every few hundred ticks: a store
@@ -237,8 +309,9 @@ public:
     ///   2. with GDSF: the count the entry would start from (its ghost's,
     ///      raised by this access); the score it would have after a period
     ///      of decay, against the eviction threshold (it would survive the
-    ///      next sweep); and the room the budget leaves. A value that fails either
-    ///      is not stored: a newcomer leaves a ghost, which counts its next
+    ///      next sweep); and room under the cap, from the calling thread's
+    ///      share (GDSFPolicy::takeRoom). A value that fails either is not
+    ///      stored: a newcomer leaves a ghost, which counts its next
     ///      accesses;
     ///   3. a tick of the maintenance sweep, when the value is stored, when a
     ///      newcomer is ghosted, or when a ghost qualifies but finds no room
@@ -285,7 +358,7 @@ public:
             const float score = static_cast<float>(count) * policy.decayRate() * avg_cost
                               / static_cast<float>(std::max(est_bytes, uint32_t{1}));
             const bool qualifies = score >= policy.threshold();
-            if (!qualifies || policy.isOverBudget(est_bytes)) {
+            if (!qualifies || !policy.takeRoom(est_bytes)) {
                 if (!has_ghost) {
                     map_.insert_ghost(key, count, est_bytes, est_flags);
                     tickSweep();
@@ -295,7 +368,6 @@ public:
                 return {};
             }
             tickSweep();
-            policy.recordAdmission(est_bytes);
         } else {
             tickSweep();
         }
@@ -623,13 +695,14 @@ public:
     /// Transient pool for values returned without caching (ghost REJECT path).
     /// With GDSF, each value is counted from its construction to its release,
     /// once no reader holds it: its pool block, read on it, and what it owns.
-    /// The L1 holds it and does not cache it: counted in transit besides (see
-    /// L1Ledger), as are the pool's retire lists.
+    /// The L1 holds it and does not cache it: counted in transit besides, and
+    /// served (see L1Ledger), as are the pool's retire lists: outside what
+    /// the budget's cap bounds.
     epoch::memory_pool<Value>& transientPool() {
         static auto* p = [] {
             auto* pool = new epoch::memory_pool<Value>();
             if constexpr (kHasGDSF) {
-                static constexpr epoch::pool_accounting<Value> kAccounting{&kL1HeldInTransit, &weighTransient};
+                static constexpr epoch::pool_accounting<Value> kAccounting{&kL1Served, &weighTransient};
                 pool->set_accounting(&kAccounting);
             }
             return pool;

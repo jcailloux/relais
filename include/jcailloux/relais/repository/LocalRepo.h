@@ -347,11 +347,12 @@ protected:
                 } else if (!outcome.after) {
                     evict(id);
                 } else {
-                    // The tiers above read `after` only with the pre-image.
+                    // The tiers above read `after` only with the pre-image;
+                    // the caller, never.
                     if constexpr (WithBefore)
-                        storeThrough(id, snap, std::as_const(*outcome.after));
+                        storeThrough<false>(id, snap, std::as_const(*outcome.after));
                     else
-                        storeThrough(id, snap, std::move(*outcome.after));
+                        storeThrough<false>(id, snap, std::move(*outcome.after));
                 }
             }
             co_return outcome;
@@ -469,8 +470,9 @@ protected:
             static_cast<const E*>(hit.value), std::move(hit.guard));
     }
 
-    /// Put entity in cache (copy), as a write stores its row: no admission,
-    /// one tick (see CacheTier::store). Returns Hit for flexible use.
+    /// Put entity in cache (copy), as a write stores its row: admitted as a
+    /// write's copy, one tick (see CacheTier::store). Returns Hit for
+    /// flexible use.
     static typename Tier::Hit putInCache(const Key& key, const E& src,
         uint32_t now_sec = runtime::detail::CachedClock::now())
     {
@@ -758,13 +760,17 @@ private:
     /// or copied only once the bump succeeded. A mutation landing during the
     /// store is caught by the check after it, as for a read-fill (see
     /// RecheckGuard::changed).
-    template<typename Row>
+    /// Viewed: the caller reads the row back (CacheTier::store); otherwise,
+    /// a copy the budget refuses is freed at once (CacheTier::storeUnviewed).
+    template<bool Viewed = true, typename Row>
     static typename Tier::Hit storeThrough(const Key& id, uint64_t snap, Row&& row) {
         if (!Recheck::bumpFrom(id, snap)) {
             tier().evict(id);
             return {};
         }
-        auto hit = tier().store(id, E(std::forward<Row>(row)), buildMetadata());
+        typename Tier::Hit hit;
+        if constexpr (Viewed) hit = tier().store(id, E(std::forward<Row>(row)), buildMetadata());
+        else hit = tier().storeUnviewed(id, E(std::forward<Row>(row)), buildMetadata());
         if (Recheck::changedAfterStore(id, snap + 1)) tier().evictIfSame(id, hit.value);
         return hit;
     }

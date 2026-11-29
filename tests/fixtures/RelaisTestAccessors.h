@@ -293,6 +293,37 @@ struct TestInternals {
         Repo::putInCache(key, entity);
     }
 
+    /// What a write's store did with its copy: kept in the L1, or refused;
+    /// either way, the value it served is the entity written.
+    struct WriteOutcome {
+        bool kept = false;
+        bool served = false;
+    };
+
+    /// A write's store whose caller does not read the row back, as an
+    /// update's (CacheTier::storeUnviewed): whether its copy went in.
+    template<typename Repo, typename Key>
+    static bool storeUnviewed(const Key& key, const typename Repo::EntityType& entity) {
+        return static_cast<bool>(Repo::tier().storeUnviewed(
+            key, typename Repo::EntityType(entity), Repo::buildMetadata()));
+    }
+
+    /// Serves a value as the L1 serves one it does not store (its tier's
+    /// transient pool), and lets go of it at once: held until no reader can
+    /// still see it.
+    template<typename Repo>
+    static void serveUncached(const typename Repo::EntityType& entity) {
+        (void)Repo::tier().transientHit(typename Repo::EntityType(entity));
+    }
+
+    /// putInCache, and what the store did with the copy (see
+    /// CacheTier::store).
+    template<typename Repo, typename Key>
+    static WriteOutcome storeAsWrite(const Key& key, const typename Repo::EntityType& entity) {
+        auto hit = Repo::putInCache(key, entity);
+        return {hit.meta != nullptr, hit.value != nullptr && hit.value->key() == entity.key()};
+    }
+
     /// Direct L1 cache invalidate.
     template<typename Repo, typename Key>
     static void evict(const Key& key) {
@@ -726,6 +757,42 @@ struct TestInternals {
     static uint64_t budgetCacheBytes() {
         return jcailloux::relais::cache::GDSFPolicy::instance().cache_bytes_.load(
             std::memory_order_relaxed);
+    }
+
+    /// The wake-ups threads whose share of the room was used up asked of the
+    /// maintenance thread (see GDSFPolicy::askForShare).
+    static uint32_t sharesAsked() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().shares_asked_.load(
+            std::memory_order_relaxed);
+    }
+
+    /// Lowers the flag the maintenance thread raises while it works, as it
+    /// does when it rests: the next thread whose share is used up wakes it.
+    static void lowerAwakeFlag() {
+        jcailloux::relais::cache::GDSFPolicy::instance().awake_.store(
+            false, std::memory_order_relaxed);
+    }
+
+    /// Whether the maintenance thread works (the flag raised) or rests.
+    static bool controllerAwake() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().awake_.load(
+            std::memory_order_relaxed);
+    }
+
+    /// What the last share set aside for the threads it did not see, and the
+    /// equal part of each thread it saw.
+    static uint64_t shareReserve() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().reserve_.bytes.load(
+            std::memory_order_relaxed);
+    }
+    static uint64_t evenShare() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().reserve_.even.load(
+            std::memory_order_relaxed);
+    }
+
+    /// The bytes the calling thread's stores may still take under the cap.
+    static uint64_t shareLeft() {
+        return jcailloux::relais::cache::detail::L1Ledger::shareLeft();
     }
 
     /// Seed the average construction time for a repo (test-only).
