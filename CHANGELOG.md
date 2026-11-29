@@ -237,6 +237,10 @@
   a round trip to the database. Views no longer have a fixed limit: the marks
   they take are added as needed and kept, 64 bytes each: 4096, or at most
   twice as many as views were ever held at once.
+- **ThreadSanitizer could report a data race in relais** as threads ended
+  while others started: a thread that took the number another one gave back,
+  the one the L1 tells its threads apart by, read what that thread wrote with
+  it without the ordering the C++ memory model requires.
 
 ## [4.0.0] - 2026-10-22
 

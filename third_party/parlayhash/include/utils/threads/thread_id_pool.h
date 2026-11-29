@@ -1,3 +1,8 @@
+// Vendored from cmuparlay's parlayhash (MIT, see LICENSE) and changed for
+// relais: acquire reads the top of the available IDs with acquire, before it
+// reads the next one (upstream reads it relaxed: nothing then orders that read
+// after the write of `next` by the thread that gave the ID back, a data race
+// that ThreadSanitizer reports).
 
 #ifndef PARLAY_INTERNAL_THREAD_ID_POOL_H_
 #define PARLAY_INTERNAL_THREAD_ID_POOL_H_
@@ -44,6 +49,11 @@ class ThreadIdPool : public std::enable_shared_from_this<ThreadIdPool> {
 
   // Returns the number of assigned thread IDs in the range [0...get_num_thread_ids())
   friend thread_id_type get_num_thread_ids();
+
+#ifdef RELAIS_BUILDING_TESTS
+  // While set, called by each acquire before it reads the available IDs.
+  static inline std::atomic<void (*)()> acquire_pause{nullptr};
+#endif
 
 
   ~ThreadIdPool() noexcept {
@@ -100,15 +110,22 @@ class ThreadIdPool : public std::enable_shared_from_this<ThreadIdPool> {
 
   // Grab a free ID from the available list, or if there are none available, allocate a new one.
   ThreadId* acquire() {
+#ifdef RELAIS_BUILDING_TESTS
+    if (auto pause = acquire_pause.load(std::memory_order_relaxed)) pause();
+#endif
     if (available_ids.load(std::memory_order_relaxed)) {
       // We only take the lock if there are available IDs in the pool. In the common case
       // where there are no relinquished IDs available for re-use we don't need the lock.
       static std::mutex m_;
       std::lock_guard<std::mutex> g_{m_};
 
-      ThreadId* current = available_ids.load(std::memory_order_relaxed);
+      // Acquire, on a failed CAS too, which reads the top again: the read of
+      // current->next comes after the write of it by the thread that gave
+      // current back, which its release CAS published. No ABA: the lock lets
+      // one thread at a time take IDs.
+      ThreadId* current = available_ids.load(std::memory_order_acquire);
       while (current && !available_ids.compare_exchange_weak(current, current->next,
-               std::memory_order_acquire, std::memory_order_relaxed)) {}
+               std::memory_order_acquire, std::memory_order_acquire)) {}
       if (current) { return current; }
     }
     return new ThreadId(num_thread_ids.fetch_add(1));

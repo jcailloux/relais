@@ -38,7 +38,10 @@
  *     tickets at once; a scan reads the tickets of every chunk, up to the
  *     last one taken;
  *   - the top of the free tickets has its cache line to itself: guards that
- *     take from the stack would otherwise slow those that read the epoch.
+ *     take from the stack would otherwise slow those that read the epoch;
+ *   - a thread ID given back at a thread's end goes to the next thread that
+ *     asks for one, with the link to the next free ID its giver wrote, though
+ *     nothing else orders the two threads (checked under TSan).
  *
  * Maps are function-local statics: ChunkMap never frees its table (it is meant
  * to be a static singleton), so a static keeps it reachable for leak checkers.
@@ -891,4 +894,61 @@ TEST_CASE("epoch - the top of the free tickets has its cache line to itself",
     CHECK(line(&ep->ticket_free_head) != line(last_byte_before));
     CHECK(line(&ep->ticket_free_head) != line(&ep->ticket_high_water));
     CHECK(line(&ep->ticket_free_head) != line(&ep->current_epoch));
+}
+
+namespace {
+
+std::atomic<bool> id_given_back{false};
+std::atomic<bool> taker_held{false};
+thread_local bool hold_acquire_here = false;
+
+// Built before its thread asks for an ID, so destroyed after the thread gave
+// it back: marks that end, relaxed, which orders nothing.
+struct MarkIdGivenBack {
+    ~MarkIdGivenBack() { id_given_back.store(true, std::memory_order_relaxed); }
+};
+
+// Holds the first ID request of the thread that sets it, before it reads the
+// free IDs, until the giver's ID is back; relaxed, ordering nothing.
+void holdAcquire() {
+    if (!hold_acquire_here) return;
+    hold_acquire_here = false;
+    taker_held.store(true, std::memory_order_relaxed);
+    while (!id_given_back.load(std::memory_order_relaxed)) std::this_thread::yield();
+}
+
+}  // namespace
+
+// A thread's end gives its ID back to the free IDs (parlay's, which number
+// the epoch's workers), writing the link to the next free one; the next
+// thread that asks takes it, and reads that link. A thread holds a reference
+// to the pool before it reads the free IDs, and the giver drops its own after
+// it gave its ID back: a taker that took its reference first, then read the
+// free IDs after the ID came back, learns of it by the free IDs alone. Their
+// top must then be read with acquire, which orders the read of the link
+// after its write. Read relaxed, TSan reports a race on the link at each run.
+TEST_CASE("epoch - a thread ID given back goes with its link to the next thread that asks",
+          "[chunkmap][epoch]") {
+    using Pool = parlay::internal::ThreadIdPool;
+    id_given_back.store(false);
+    taker_held.store(false);
+    Pool::acquire_pause.store(&holdAcquire);
+    struct Unhook {
+        ~Unhook() { Pool::acquire_pause.store(nullptr); }
+    } unhook;
+
+    unsigned given_back = ~0u;
+    unsigned taken = ~0u;
+    std::thread taker([&] {
+        hold_acquire_here = true;
+        taken = parlay::my_thread_id();
+    });
+    while (!taker_held.load(std::memory_order_relaxed)) std::this_thread::yield();
+    std::thread giver([&] {
+        thread_local MarkIdGivenBack mark;
+        given_back = parlay::my_thread_id();
+    });
+    giver.join();
+    taker.join();
+    CHECK(taken == given_back);
 }
