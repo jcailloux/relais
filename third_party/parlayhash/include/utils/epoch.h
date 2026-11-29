@@ -37,7 +37,12 @@
 //     would let the epoch advance past the second one's reads; the ticket a
 //     thread keeps for its next guard goes back to the free tickets at the
 //     thread's end (see ticket_pocket): kept, threads that come and go would
-//     use them all up.
+//     use them all up; the tickets come in chunks, one added when guards
+//     have taken them all (see ticket_chunks): a fixed number would abort the
+//     process past as many guards at once;
+//   - the epoch every pool shares is never destroyed (see get_epoch_slow): a
+//     thread that ends after the statics were destroyed gives its tickets
+//     back to it.
 
 // ***************************
 // Epoch-based memory reclamation
@@ -83,11 +88,15 @@
 // parlay::num_thread_ids() which are from "parlay/thread_specific.h".
 // ***************************
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
+#include <new>
 #include <ostream>
 #include <vector>
 #include <type_traits>
@@ -191,53 +200,91 @@ struct alignas(64) epoch_s {
 
   std::vector<announce_slot> announcements;
 
-  // Ticket-based epoch protection (thread-hop safe)
+  // A reader's mark, one per guard (see EpochGuard): the epoch it announces,
+  // -1 when inactive. Its address stays while the epoch lives: the guard
+  // holds it.
   struct alignas(64) epoch_ticket {
-      std::atomic<long> epoch{-1};  // -1 = inactive
+    std::atomic<long> epoch{-1};
+    // Its successor on the free tickets (see ticket_free_head). A pop reads it
+    // while the ticket may be taken and given back meanwhile, its successor
+    // rewritten: that read is then stale, and the pop's CAS fails.
+    std::atomic<int> next{-1};
+    int index = 0;  // its number (see ticket_at)
   };
 
-  static constexpr int max_tickets = 4096;
-  epoch_ticket tickets[max_tickets];
-  // The free tickets: a stack linked by ticket_next, whose top packs the top
-  // ticket (low 32 bits, -1 when empty) and a count of the top's changes (high
-  // 32 bits). A pop that read a top which was taken, then given back with
-  // another ticket under it, fails its CAS on the count: on the ticket alone,
-  // it would put the ticket it read under it, now lent, back on top. Starts
-  // with ticket 0 on top, unchanged.
-  std::atomic<uint64_t> ticket_free_head{0};
-  std::atomic<int> ticket_high_water{0};  // max ticket index ever acquired + 1
-  // A free ticket's successor in the stack. A pop reads it while the ticket may
-  // be taken and given back meanwhile, its successor rewritten: that read is
-  // then stale, and the pop's CAS fails.
-  std::atomic<int> ticket_next[max_tickets];
+  // The tickets, in chunks never freed while the epoch lives: chunk 0 holds
+  // tickets 0 to first_tickets - 1, built with the epoch; chunk k >= 1, added
+  // when guards have taken all the tickets before it, as many as there are
+  // before it, from first_tickets << (k - 1) on (parlay's ThreadSpecific
+  // grows the same way). 64 bytes a ticket: the chunks hold first_tickets, or
+  // at most twice as many tickets as were ever out at once (held by guards,
+  // or kept in pockets).
+  static constexpr int first_ticket_bits = 12;
+  static constexpr int first_tickets = 1 << first_ticket_bits;
+  // 2^30 tickets in all: a number of tickets fits an int.
+  static constexpr int max_ticket_chunks = 19;
+  std::atomic<epoch_ticket*> ticket_chunks[max_ticket_chunks] = {};
+  int ticket_chunk_count = 0;  // under ticket_growth
+  std::mutex ticket_growth;    // one thread adds a chunk at a time
+
+  static constexpr int ticket_chunk(int t) {
+    return t < first_tickets
+        ? 0 : std::bit_width(static_cast<unsigned>(t)) - first_ticket_bits;
+  }
+  static constexpr int ticket_chunk_base(int k) {
+    return k == 0 ? 0 : first_tickets << (k - 1);
+  }
+  static constexpr int ticket_chunk_size(int k) {
+    return k == 0 ? first_tickets : first_tickets << (k - 1);
+  }
+  // The ticket numbered t: its chunk was published before t went on the free
+  // tickets, and the acquire read of their top that found t carries it.
+  epoch_ticket& ticket_at(int t) {
+    const int k = ticket_chunk(t);
+    return ticket_chunks[k].load(std::memory_order_acquire)[t - ticket_chunk_base(k)];
+  }
+
+  // The free tickets: a stack linked by epoch_ticket::next, whose top packs
+  // the top ticket's number (low 32 bits, -1 when empty) and a count of the
+  // top's changes (high 32 bits). A pop that read a top which was taken, then
+  // given back with another ticket under it, fails its CAS on the count: on
+  // the ticket alone, it would put the ticket it read under it, now lent,
+  // back on top. Starts with ticket 0 on top, unchanged. Alone on its cache
+  // line: a guard that takes from the stack or gives back to it writes it,
+  // while every guard reads the epoch.
+  alignas(64) std::atomic<uint64_t> ticket_free_head{0};
+  // The highest number of a ticket ever taken from the free tickets, + 1: the
+  // scans of the tickets stop there (see ticket_holds_back).
+  alignas(64) std::atomic<int> ticket_high_water{0};
 
   // A thread's pocket: the ticket its last guard gave back, which its next
   // guard of the same epoch takes without a CAS on the top of the stack.
-  // `ticket` holds a ticket of `owner`, or else one of the states below, with
-  // `owner` null. One pocket per thread for all epochs: a private epoch_s
-  // outlives the threads that gave its tickets back. No destructor: GCC
-  // reaches a thread_local that has one through a call that checks its
-  // initialization, on each access. ticket_pocket_return gives it back.
+  // `ticket` holds the address of a ticket of `owner`, or else one of the
+  // states below, which no ticket's address is, with `owner` null. One pocket
+  // per thread for all epochs: a private epoch_s outlives the threads that
+  // gave its tickets back. No destructor: GCC reaches a thread_local that has
+  // one through a call that checks its initialization, on each access.
+  // ticket_pocket_return gives it back.
   struct ticket_pocket {
     epoch_s* owner;
-    int ticket;
+    uintptr_t ticket;
   };
-  static constexpr int pocket_empty = -1;
-  static constexpr int pocket_unarmed = -2;  // empty, its return not armed yet
-  static constexpr int pocket_closed = -3;   // returned: holds nothing more
+  static constexpr uintptr_t pocket_empty = 0;
+  static constexpr uintptr_t pocket_unarmed = 1;  // empty, its return not armed yet
+  static constexpr uintptr_t pocket_closed = 2;   // returned: holds nothing more
   static inline thread_local ticket_pocket tl_pocket{nullptr, pocket_unarmed};
 
   // At the thread's end, gives the pocket's ticket back to the stack of its
   // epoch, and closes the pocket: a guard that ends after that, in another
   // thread_local's destructor, gives its ticket back to the stack. Armed by
-  // its first use on the thread, as the pocket first fills. A thread that
-  // ends after the global epoch was destroyed, with the statics, writes to
-  // the links and top of its stack only: atomics without a destructor, in
-  // storage that stays.
+  // its first use on the thread, as the pocket first fills. The global epoch
+  // is never destroyed: a thread that ends after the statics gives its
+  // ticket back to it too.
   struct ticket_pocket_return {
     ~ticket_pocket_return() {
       ticket_pocket& p = tl_pocket;
-      if (p.owner != nullptr) p.owner->push_free_ticket(p.ticket);
+      if (p.owner != nullptr)
+        p.owner->push_free_ticket(reinterpret_cast<epoch_ticket*>(p.ticket));
       p = {nullptr, pocket_closed};
     }
   };
@@ -267,10 +314,14 @@ struct alignas(64) epoch_s {
     announcements(std::vector<announce_slot>(max_num_workers)),
     current_epoch(0),
     epoch_state(0) {
-    for (int i = 0; i < max_tickets - 1; i++)
-      ticket_next[i].store(i + 1, std::memory_order_relaxed);
-    ticket_next[max_tickets - 1].store(-1, std::memory_order_relaxed);
+    add_ticket_chunk();  // tickets 0 to first_tickets - 1, linked in order
     init_membarrier();
+  }
+
+  // A private epoch's end: the guards on it have ended, and the threads that
+  // gave its tickets back too (see ticket_pocket).
+  ~epoch_s() {
+    for (auto& chunk : ticket_chunks) delete[] chunk.load(std::memory_order_relaxed);
   }
 
   long get_current() {
@@ -305,36 +356,91 @@ struct alignas(64) epoch_s {
   }
 
   // Ticket-based announce/unannounce (thread-hop safe)
-  int acquire_ticket() {
+  epoch_ticket* acquire_ticket() {
     ticket_pocket& p = tl_pocket;
-    int t;
     if (p.owner == this) {
-      t = p.ticket;
+      epoch_ticket* t = reinterpret_cast<epoch_ticket*>(p.ticket);
       p = {nullptr, pocket_empty};
       return t;
     }
+    if (epoch_ticket* t = pop_free_ticket()) return t;
+    return add_tickets();
+  }
+
+  // Takes the ticket on top of the free tickets, and raises the high-water
+  // mark to it (a ticket from a pocket is under it already: it was taken
+  // from the free tickets before). Null when none is free.
+  epoch_ticket* pop_free_ticket() {
     // The acquire read of the top orders the read of its successor after the
     // push that put it there; a later push of the same ticket rewrote it, but
     // also changed the count, and the CAS fails.
     uint64_t head = ticket_free_head.load(std::memory_order_acquire);
+    int t;
     while ((t = free_head_ticket(head)) >= 0) {
-      const int next = ticket_next[t].load(std::memory_order_relaxed);
+      epoch_ticket& ticket = ticket_at(t);
+      const int next = ticket.next.load(std::memory_order_relaxed);
 #ifdef RELAIS_BUILDING_TESTS
       if (auto pause = ticket_pop_pause.load(std::memory_order_relaxed)) pause();
 #endif
       if (ticket_free_head.compare_exchange_weak(
               head, pack_free_head(next, free_head_changes(head) + 1),
-              std::memory_order_acq_rel, std::memory_order_acquire))
-        return t;
+              std::memory_order_acq_rel, std::memory_order_acquire)) {
+        raise_high_water(t);
+        return &ticket;
+      }
     }
-    std::cerr << "epoch: out of tickets" << std::endl; abort();
+    return nullptr;
   }
 
-  void release_ticket(int t) {
-    tickets[t].epoch.store(-1l, std::memory_order_release);
+  // Before the guard publishes its epoch: seq_cst, so that the scanner sees
+  // the mark before the epoch store. Safe even if the scanner reads the mark
+  // before the epoch is set: the ticket's epoch is -1 (inactive), and the
+  // scanner skips it.
+  void raise_high_water(int t) {
+    int hw = ticket_high_water.load(std::memory_order_relaxed);
+    while (t >= hw) {
+      if (ticket_high_water.compare_exchange_weak(hw, t + 1,
+              std::memory_order_seq_cst, std::memory_order_relaxed))
+        break;
+    }
+  }
+
+  // No ticket free: adds the next chunk, keeps its first ticket and puts the
+  // others on top of the free tickets. One thread at a time: one that finds
+  // tickets given back or added meanwhile takes one of them instead. Out of
+  // line: rare, and long.
+  [[gnu::noinline]] epoch_ticket* add_tickets() {
+    std::lock_guard<std::mutex> lock(ticket_growth);
+    if (epoch_ticket* t = pop_free_ticket()) return t;
+    const int size = ticket_chunk_size(ticket_chunk_count);
+    epoch_ticket* chunk = add_ticket_chunk();
+    push_free_tickets(chunk[1].index, chunk[size - 1]);
+    raise_high_water(chunk[0].index);
+    return &chunk[0];
+  }
+
+  // Builds the next chunk, its tickets linked in order, the last one to none,
+  // and publishes it. Aborts past the last chunk, or out of memory.
+  epoch_ticket* add_ticket_chunk() {
+    const int k = ticket_chunk_count;
+    epoch_ticket* chunk = k < max_ticket_chunks
+        ? new (std::nothrow) epoch_ticket[ticket_chunk_size(k)] : nullptr;
+    if (chunk == nullptr) { std::cerr << "epoch: out of tickets" << std::endl; abort(); }
+    const int base = ticket_chunk_base(k), size = ticket_chunk_size(k);
+    for (int i = 0; i < size; i++) {
+      chunk[i].index = base + i;
+      chunk[i].next.store(i + 1 < size ? base + i + 1 : -1, std::memory_order_relaxed);
+    }
+    ticket_chunks[k].store(chunk, std::memory_order_release);
+    ticket_chunk_count = k + 1;
+    return chunk;
+  }
+
+  void release_ticket(epoch_ticket* t) {
+    t->epoch.store(-1l, std::memory_order_release);
     ticket_pocket& p = tl_pocket;
     if (p.ticket == pocket_empty) {
-      p = {this, t};
+      p = {this, reinterpret_cast<uintptr_t>(t)};
       return;
     }
     release_ticket_slow(t);
@@ -343,56 +449,67 @@ struct alignas(64) epoch_s {
   // A pocket not armed yet (the thread's first fill arms its return), full or
   // closed. Out of line: inlined, it made GCC stop inlining the destructor of
   // a guard moved from, which then costs a call that does nothing.
-  [[gnu::noinline]] void release_ticket_slow(int t) {
+  [[gnu::noinline]] void release_ticket_slow(epoch_ticket* t) {
     ticket_pocket& p = tl_pocket;
     if (p.ticket == pocket_unarmed) {
       static_cast<void>(&tl_pocket_return);  // its first use arms it
-      p = {this, t};
+      p = {this, reinterpret_cast<uintptr_t>(t)};
       return;
     }
     push_free_ticket(t);
   }
 
   // Puts t on top of the free tickets.
-  void push_free_ticket(int t) {
+  void push_free_ticket(epoch_ticket* t) { push_free_tickets(t->index, *t); }
+
+  // Puts the tickets from the one numbered `first` to `last`, linked, on top
+  // of the free tickets.
+  void push_free_tickets(int first, epoch_ticket& last) {
     uint64_t head = ticket_free_head.load(std::memory_order_relaxed);
-    do { ticket_next[t].store(free_head_ticket(head), std::memory_order_relaxed); }
+    do { last.next.store(free_head_ticket(head), std::memory_order_relaxed); }
     while (!ticket_free_head.compare_exchange_weak(
-               head, pack_free_head(t, free_head_changes(head) + 1),
+               head, pack_free_head(first, free_head_changes(head) + 1),
                std::memory_order_release, std::memory_order_relaxed));
   }
 
-  int announce_ticket() {
-    int t = acquire_ticket();
-    // Update high-water mark BEFORE publishing the epoch (seq_cst ordering
-    // ensures the scanner sees the high-water update before the epoch store).
-    // Safe even if scanner reads high-water before the epoch is set: the
-    // ticket has epoch=-1 (inactive), so the scanner skips it.
-    int hw = ticket_high_water.load(std::memory_order_relaxed);
-    while (t >= hw) {
-      if (ticket_high_water.compare_exchange_weak(hw, t + 1,
-              std::memory_order_seq_cst, std::memory_order_relaxed))
-        break;
-    }
+  epoch_ticket* announce_ticket() {
+    epoch_ticket* t = acquire_ticket();
 #ifdef __linux__
     // On Linux, epoch_barrier() (MEMBARRIER_CMD_PRIVATE_EXPEDITED) guarantees
     // that when the scanner reads this ticket, it sees our store. A stale
     // epoch value is safe: it's conservative (prevents the scanner from
     // advancing), and we don't hold pointers to data from before our announce.
     // This eliminates the verification re-read of current_epoch.
-    tickets[t].epoch.store(get_current(), std::memory_order_relaxed);
+    t->epoch.store(get_current(), std::memory_order_relaxed);
     return t;
 #else
     while (true) {
       long current_e = get_current();
       long tmp = current_e;
-      tickets[t].epoch.exchange(tmp, std::memory_order_seq_cst);
+      t->epoch.exchange(tmp, std::memory_order_seq_cst);
       if (get_current() == current_e) return t;
     }
 #endif
   }
 
-  void unannounce_ticket(int t) { release_ticket(t); }
+  void unannounce_ticket(epoch_ticket* t) { release_ticket(t); }
+
+  // Whether a ticket announces an epoch before e: it holds the advance from e
+  // back. Reads the tickets up to the high-water mark. The chunks under the
+  // mark reach the scan through it: a thread raises it past a chunk's start
+  // after it took a ticket of that chunk, published before.
+  bool ticket_holds_back(long e) {
+    const int hw = ticket_high_water.load(std::memory_order_seq_cst);
+    for (int k = 0, base = 0; base < hw; base = ticket_chunk_base(++k)) {
+      const epoch_ticket* chunk = ticket_chunks[k].load(std::memory_order_acquire);
+      const int n = std::min(ticket_chunk_size(k), hw - base);
+      for (int i = 0; i < n; i++) {
+        const long te = chunk[i].epoch.load(std::memory_order_acquire);
+        if (te != -1l && te < e) return true;
+      }
+    }
+    return false;
+  }
 
   // An advancer is a thread that advances the epoch for every worker, by full
   // update_epoch calls; relais's, at most one per millisecond while blocks
@@ -493,12 +610,7 @@ struct alignas(64) epoch_s {
     if (i == 0) barrier_once((long) current_e);
     size_t workers = num_workers();
     if (i == workers) {
-      // Scan only allocated tickets (high-water mark) before incrementing epoch
-      int hw = ticket_high_water.load(std::memory_order_seq_cst);
-      for (int t = 0; t < hw; t++) {
-        long te = tickets[t].epoch.load(std::memory_order_acquire);
-        if (te != -1l && te < (long)current_e) return current_state;
-      }
+      if (ticket_holds_back((long)current_e)) return current_state;
       for (const auto h : before_epoch_hooks) h();
       long tmp = current_e;
       if (current_epoch.load() == current_e &&
@@ -540,12 +652,7 @@ struct alignas(64) epoch_s {
 	  return false;
     } while (num_workers() != workers); // this is unlikely to loop
 
-    // Scan only allocated tickets (high-water mark) before incrementing epoch
-    int hw = ticket_high_water.load(std::memory_order_seq_cst);
-    for (int t = 0; t < hw; t++) {
-      long te = tickets[t].epoch.load(std::memory_order_acquire);
-      if (te != -1l && te < current_e) return false;
-    }
+    if (ticket_holds_back(current_e)) return false;
 
     // if so then increment current epoch
     for (const auto h : before_epoch_hooks) h();
@@ -560,10 +667,12 @@ struct alignas(64) epoch_s {
   // C++17 inline variable: single instance across all translation units.
   inline std::atomic<epoch_s*> epoch_ptr_{nullptr};
 
+  // Built at its first use, and never destroyed: a thread that ends after the
+  // statics were destroyed gives its tickets back to it (see ticket_pocket).
   [[gnu::noinline]] inline epoch_s& get_epoch_slow() {
-    static epoch_s epoch;
-    epoch_ptr_.store(&epoch, std::memory_order_relaxed);
-    return epoch;
+    static epoch_s* const epoch = new epoch_s;
+    epoch_ptr_.store(epoch, std::memory_order_relaxed);
+    return *epoch;
   }
 
   // Juat one epoch structure shared by all
@@ -979,9 +1088,10 @@ private:
   }
 
   // RAII guard using ticket-based epoch protection (thread-hop safe).
-  // Safe to hold across co_await — tickets are thread-agnostic.
+  // Safe to hold across co_await — tickets are thread-agnostic. Holds its
+  // ticket's address.
   struct EpochGuard {
-    int ticket_ = -1;
+    internal::epoch_s::epoch_ticket* ticket_ = nullptr;
     EpochGuard() = default;
     static EpochGuard acquire() {
       EpochGuard g;
@@ -989,16 +1099,16 @@ private:
       return g;
     }
     ~EpochGuard() {
-      if (ticket_ >= 0) internal::get_epoch().unannounce_ticket(ticket_);
+      if (ticket_ != nullptr) internal::get_epoch().unannounce_ticket(ticket_);
     }
-    EpochGuard(EpochGuard&& o) noexcept : ticket_(o.ticket_) { o.ticket_ = -1; }
+    EpochGuard(EpochGuard&& o) noexcept : ticket_(o.ticket_) { o.ticket_ = nullptr; }
     EpochGuard& operator=(EpochGuard&& o) noexcept {
-      if (ticket_ >= 0) internal::get_epoch().unannounce_ticket(ticket_);
-      ticket_ = o.ticket_; o.ticket_ = -1; return *this;
+      if (ticket_ != nullptr) internal::get_epoch().unannounce_ticket(ticket_);
+      ticket_ = o.ticket_; o.ticket_ = nullptr; return *this;
     }
     EpochGuard(const EpochGuard&) = delete;
     EpochGuard& operator=(const EpochGuard&) = delete;
-    bool active() const { return ticket_ >= 0; }
+    bool active() const { return ticket_ != nullptr; }
   };
 
 } // end namespace epoch

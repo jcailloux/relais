@@ -30,7 +30,15 @@
  *   - a thread's end gives back the ticket it kept for its next guard,
  *     wherever that ticket was taken, and a guard that ends after it, in a
  *     thread_local's destructor, gives its own back: after threads that come
- *     and go, more than there are tickets, every ticket is free again.
+ *     and go, more than the first chunk has tickets, every ticket is free
+ *     again;
+ *   - guards hold more tickets at once than the first chunk has: each its own
+ *     ticket, which keeps its address and its epoch as chunks are added; a
+ *     chunk is added only when no ticket is free, also when threads take
+ *     tickets at once; a scan reads the tickets of every chunk, up to the
+ *     last one taken;
+ *   - the top of the free tickets has its cache line to itself: guards that
+ *     take from the stack would otherwise slow those that read the epoch.
  *
  * Maps are function-local statics: ChunkMap never frees its table (it is meant
  * to be a static singleton), so a static keeps it reachable for leak checkers.
@@ -662,7 +670,7 @@ TEST_CASE("epoch - a pop held while its top is taken and given back lends no tic
     int held_pop_took = -1;
     std::thread held([&] {
         hold_pop_here = true;
-        held_pop_took = ep->acquire_ticket();
+        held_pop_took = ep->acquire_ticket()->index;
     });
     // Lets a thread go on, and joins it.
     struct Join {
@@ -674,7 +682,9 @@ TEST_CASE("epoch - a pop held while its top is taken and given back lends no tic
 
     // Meanwhile 0 is taken, 1 taken and kept, 2 taken then given back into the
     // pocket, and 0 given back onto the stack, with 3 under it.
-    int first = -1, kept = -1, pocketed = -1;
+    Epoch::epoch_ticket* first = nullptr;
+    Epoch::epoch_ticket* kept = nullptr;
+    Epoch::epoch_ticket* pocketed = nullptr;
     std::atomic<bool> pocket_filled{false};
     std::atomic<bool> may_end{false};
     std::thread pocketing([&] {
@@ -688,9 +698,9 @@ TEST_CASE("epoch - a pop held while its top is taken and given back lends no tic
     });
     Join join_pocketing{pocketing, may_end};
     while (!pocket_filled.load()) std::this_thread::yield();
-    REQUIRE(first == 0);
-    REQUIRE(kept == 1);
-    REQUIRE(pocketed == 2);
+    REQUIRE(first->index == 0);
+    REQUIRE(kept->index == 1);
+    REQUIRE(pocketed->index == 2);
 
     pop_released.store(true);
     held.join();
@@ -701,9 +711,9 @@ TEST_CASE("epoch - a pop held while its top is taken and given back lends no tic
     std::vector<int> left;
     onNewThread([&] {
         while (Epoch::free_head_ticket(ep->ticket_free_head.load()) >= 0)
-            left.push_back(ep->acquire_ticket());
+            left.push_back(ep->acquire_ticket()->index);
     });
-    std::vector<int> free_tickets(Epoch::max_tickets - 3);
+    std::vector<int> free_tickets(Epoch::first_tickets - 3);
     std::iota(free_tickets.begin(), free_tickets.end(), 3);
     CHECK(left == free_tickets);
 }
@@ -716,7 +726,7 @@ std::vector<int> drainFreeTickets(epoch::internal::epoch_s& ep) {
     std::vector<int> left;
     std::thread([&] {
         while (epoch::internal::epoch_s::free_head_ticket(ep.ticket_free_head.load()) >= 0)
-            left.push_back(ep.acquire_ticket());
+            left.push_back(ep.acquire_ticket()->index);
     }).join();
     std::sort(left.begin(), left.end());
     return left;
@@ -726,16 +736,16 @@ std::vector<int> drainFreeTickets(epoch::internal::epoch_s& ep) {
 // destructor.
 struct TicketKeptTillThreadEnd {
     epoch::internal::epoch_s* ep = nullptr;
-    int ticket = -1;
+    epoch::internal::epoch_s::epoch_ticket* ticket = nullptr;
     ~TicketKeptTillThreadEnd() { if (ep != nullptr) ep->release_ticket(ticket); }
 };
 
 }  // namespace
 
 // A thread keeps the ticket its last guard gave back, for its next guard.
-// Threads that come and go, one more than there are tickets, must leave every
-// ticket free after them; kept, they would empty the stack, and a take from an
-// empty stack aborts.
+// Threads that come and go, one more than the first chunk has tickets, must
+// leave every ticket free after them; kept, they would empty the stack, and
+// each take from an empty stack would add tickets.
 TEST_CASE("epoch - a thread's end gives back the ticket it kept for its next guard",
           "[chunkmap][epoch]") {
     using Epoch = epoch::internal::epoch_s;
@@ -745,21 +755,21 @@ TEST_CASE("epoch - a thread's end gives back the ticket it kept for its next gua
     int ended = 0;
 
     SECTION("threads that take a ticket and give it back") {
-        // The loop stops on an empty stack, before a take would abort.
-        while (ended <= Epoch::max_tickets && !stackEmpty()) {
+        // The loop stops on an empty stack, before a take would add tickets.
+        while (ended <= Epoch::first_tickets && !stackEmpty()) {
             std::thread([&] { ep->release_ticket(ep->acquire_ticket()); }).join();
             ++ended;
         }
-        CHECK(ended == Epoch::max_tickets + 1);
+        CHECK(ended == Epoch::first_tickets + 1);
     }
     SECTION("threads that give back a ticket taken on another thread") {
-        while (ended <= Epoch::max_tickets && !stackEmpty()) {
+        while (ended <= Epoch::first_tickets && !stackEmpty()) {
             // Taken here, on a thread that gives none of them back.
-            const int t = ep->acquire_ticket();
+            Epoch::epoch_ticket* const t = ep->acquire_ticket();
             std::thread([&] { ep->release_ticket(t); }).join();
             ++ended;
         }
-        CHECK(ended == Epoch::max_tickets + 1);
+        CHECK(ended == Epoch::first_tickets + 1);
     }
     SECTION("a guard that ends in a thread_local's destructor, after the pocket went back") {
         std::thread([&] {
@@ -771,7 +781,114 @@ TEST_CASE("epoch - a thread's end gives back the ticket it kept for its next gua
         }).join();
     }
 
-    std::vector<int> all_tickets(Epoch::max_tickets);
+    std::vector<int> all_tickets(Epoch::first_tickets);
     std::iota(all_tickets.begin(), all_tickets.end(), 0);
     CHECK(drainFreeTickets(*ep) == all_tickets);
+}
+
+// A coroutine holds its view across a round trip to the database: guards may
+// hold more tickets at once than the first chunk has. A take from an empty
+// stack adds a chunk, which the scans read, up to the last ticket taken.
+TEST_CASE("epoch - guards hold more tickets at once than the first chunk has",
+          "[chunkmap][epoch]") {
+    using Epoch = epoch::internal::epoch_s;
+    auto ep = std::make_unique<Epoch>();
+    // Tickets go back on threads that end within the test: their pockets go
+    // back to this epoch, not to the main thread's at the process's end.
+    auto onNewThread = [](auto step) { std::thread(step).join(); };
+
+    // Chunks of 4096, 4096, 8192 and 16384 tickets. The take that adds a chunk
+    // keeps its first ticket: the first of chunk 3 is the highest one taken,
+    // then the next one, taken from the free tickets.
+    constexpr int f = Epoch::first_tickets;
+    constexpr int n = 4 * f + 2;
+    const long e = ep->get_current();
+    std::vector<Epoch::epoch_ticket*> held;
+    for (int i = 0; i < n - 1; ++i) held.push_back(ep->announce_ticket());
+    CHECK(ep->ticket_high_water.load() == n - 1);
+    held.push_back(ep->announce_ticket());
+    CHECK(ep->ticket_high_water.load() == n);
+    bool numbered = true;
+    bool announced = true;
+    for (int i = 0; i < n; ++i) {
+        numbered = numbered && held[i]->index == i;
+        announced = announced && held[i]->epoch.load() == e;
+    }
+    CHECK(numbered);   // each its own ticket, in order
+    CHECK(announced);  // the first ones kept theirs as chunks were added
+
+    // No ticket announces an epoch before e: the epoch moves to e + 1. The
+    // tickets then hold the next move back, until the last of these is given
+    // back: the first of chunk 1, one inside chunk 2, the first of chunk 3,
+    // the last one taken.
+    REQUIRE(ep->update_epoch());
+    const std::vector<int> given_back_last{f, 3 * f - 5, 4 * f, n - 1};
+    auto givenBackLast = [&](int i) {
+        return std::find(given_back_last.begin(), given_back_last.end(), i)
+            != given_back_last.end();
+    };
+    onNewThread([&] {
+        for (int i = 0; i < n; ++i)
+            if (!givenBackLast(i)) ep->release_ticket(held[i]);
+    });
+    for (const int i : given_back_last) {
+        CHECK_FALSE(ep->update_epoch());
+        onNewThread([&] { ep->release_ticket(held[i]); });
+    }
+    CHECK(ep->update_epoch());
+
+    // Every ticket of the 4 chunks is free again, each once.
+    std::vector<int> all_tickets(8 * f);
+    std::iota(all_tickets.begin(), all_tickets.end(), 0);
+    CHECK(drainFreeTickets(*ep) == all_tickets);
+}
+
+// Threads that take tickets at once, past the first chunk: each ticket goes
+// to one of them, and a chunk is added only when no ticket is free, also to a
+// thread that found none while another one added a chunk.
+TEST_CASE("epoch - threads that take tickets at once each get their own and add no chunk more than needed",
+          "[chunkmap][epoch]") {
+    using Epoch = epoch::internal::epoch_s;
+    auto ep = std::make_unique<Epoch>();
+    // 8 threads take 4096 tickets each, and give none back: chunks 0 to 3,
+    // full.
+    constexpr int threads = 8;
+    constexpr int per_thread = Epoch::first_tickets;
+    std::vector<std::vector<int>> taken(threads);
+    for (auto& t : taken) t.reserve(per_thread);
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> takers;
+    for (int i = 0; i < threads; ++i)
+        takers.emplace_back([&, i] {
+            ready.fetch_add(1);
+            while (!go.load()) std::this_thread::yield();
+            for (int j = 0; j < per_thread; ++j)
+                taken[i].push_back(ep->acquire_ticket()->index);
+        });
+    while (ready.load() < threads) std::this_thread::yield();
+    go.store(true);
+    for (auto& t : takers) t.join();
+
+    std::vector<int> all_taken;
+    for (const auto& t : taken) all_taken.insert(all_taken.end(), t.begin(), t.end());
+    std::sort(all_taken.begin(), all_taken.end());
+    std::vector<int> all_tickets(threads * per_thread);
+    std::iota(all_tickets.begin(), all_tickets.end(), 0);
+    CHECK(all_taken == all_tickets);
+    CHECK(ep->ticket_high_water.load() == threads * per_thread);
+}
+
+// A guard that takes from the stack, or gives back to it, writes its top;
+// every guard reads the epoch. On one cache line, the first ones would make
+// the others wait on it at each read.
+TEST_CASE("epoch - the top of the free tickets has its cache line to itself",
+          "[chunkmap][epoch]") {
+    using Epoch = epoch::internal::epoch_s;
+    auto ep = std::make_unique<Epoch>();
+    const auto line = [](const void* p) { return reinterpret_cast<uintptr_t>(p) / 64; };
+    const auto* last_byte_before = reinterpret_cast<const char*>(&ep->ticket_growth + 1) - 1;
+    CHECK(line(&ep->ticket_free_head) != line(last_byte_before));
+    CHECK(line(&ep->ticket_free_head) != line(&ep->ticket_high_water));
+    CHECK(line(&ep->ticket_free_head) != line(&ep->current_epoch));
 }

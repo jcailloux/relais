@@ -43,7 +43,7 @@ public:
 
     /// Starts the advances, once per process: relais-clock is the epoch's
     /// advancer from then on (see epoch_s::attach_advancer), until the end of
-    /// the program, before the epoch goes. Called by every L1 as it is built.
+    /// the program. Called by every L1 as it is built.
     static void ensureStarted() {
         static const Started started;
     }

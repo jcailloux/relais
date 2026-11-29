@@ -86,6 +86,10 @@
   relais's, `relais-clock`, now does it, at most once per millisecond while
   such values wait to be freed, and not at all at rest; a long sweep no
   longer holds back the release of what the other threads replace.
+- **L1 reads no longer slow down while some threads hold several views at
+  once**, as coroutines do that keep a view across a round trip to the
+  database: each view those threads opened delayed the reads of all the
+  others.
 
 ### Deprecated
 
@@ -228,6 +232,11 @@
   (`epoch: out of tickets`), as with a thread started per task: each thread
   kept one of the 4096 marks views take, for its next view, and its end did
   not give it back. A thread's end now gives it back.
+- **A process aborted when it held 4096 views of the L1 at once**
+  (`epoch: out of tickets`), as when as many coroutines each hold one across
+  a round trip to the database. Views no longer have a fixed limit: the marks
+  they take are added as needed and kept, 64 bytes each: 4096, or at most
+  twice as many as views were ever held at once.
 
 ## [4.0.0] - 2026-10-22
 

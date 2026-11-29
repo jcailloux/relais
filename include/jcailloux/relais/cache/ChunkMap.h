@@ -218,11 +218,11 @@ public:
 
     // ChunkMap instances are static singletons (LocalRepo::cache(),
     // ListCache::cache_). Their destruction happens during static cleanup
-    // when dependent singletons (epoch, GDSFPolicy) may already be destroyed.
+    // when parlay's pool of thread ids may already be destroyed.
     // Both the ParlayHash map and the memory_pool are heap-allocated and
     // intentionally never freed — the OS reclaims all process memory at exit.
-    // ParlayHash's internal pools call get_epoch() on destruction, which would
-    // crash if the epoch singleton is already destroyed.
+    // ParlayHash's internal pools count the workers on destruction, which
+    // would crash once that pool is destroyed.
     ~ChunkMap() = default;
 
     ChunkMap(const ChunkMap&) = delete;
@@ -682,8 +682,8 @@ private:
 
     // memory_pool allocated on the heap and intentionally never freed.
     // ChunkMap instances are static singletons; during static destruction
-    // the epoch singleton may already be destroyed, and ~memory_pool calls
-    // get_epoch().update_epoch() which would crash. With CountsBytes, it
+    // parlay's pool of thread ids may already be destroyed, and ~memory_pool
+    // counts the workers, which would crash. With CountsBytes, it
     // reports each entry to the L1 ledger from its construction to its
     // destruction, retired or not.
     static epoch::memory_pool<CacheEntry>& shared_pool() {
