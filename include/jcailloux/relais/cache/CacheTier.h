@@ -670,20 +670,21 @@ public:
     // Lifecycle
     // =========================================================================
 
-    /// Register with GDSFPolicy for global sweep coordination, and hand the
-    /// table's growth to its maintenance thread (see
-    /// ChunkMap::growOnMaintenanceThread). sweep_fn and size_fn are the
-    /// caller's callbacks.
+    /// Hand the table's growth to the maintenance thread (see
+    /// ChunkMap::growOnMaintenanceThread), then register with GDSFPolicy for
+    /// global sweep coordination, last: the maintenance thread may call the
+    /// entry's callbacks, the caller's, on the cache the entry names (see
+    /// RepoRegistryEntry), as soon as it is registered.
     void enroll(RepoRegistryEntry desc) {
-        if constexpr (kHasCleanup) {
-            GDSFPolicy::instance().enroll(std::move(desc));
-            map_.growOnMaintenanceThread();
-        }
         if constexpr (kHasGDSF) {
             long nc = GDSFPolicy::instance().chunkCount();
             chunk_bits_ = static_cast<uint8_t>(
                 std::countr_zero(static_cast<unsigned long>(nc)));
             chunk_mask_ = static_cast<size_t>(nc - 1);
+        }
+        if constexpr (kHasCleanup) {
+            map_.growOnMaintenanceThread();
+            GDSFPolicy::instance().enroll(std::move(desc));
         }
     }
 

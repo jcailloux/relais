@@ -558,6 +558,20 @@ struct TestInternals {
         return total;
     }
 
+    /// The release functions published to the maintenance thread: one per
+    /// cache enrolled with one, published as its enrollment starts.
+    static size_t releaseCount() {
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        std::lock_guard lock(policy.releases_mu_);
+        return policy.releases_.size();
+    }
+
+    /// Whether the maintenance thread's own retire lists held blocks ready to
+    /// free after its last slice. Read on the maintenance thread only.
+    static bool ownReadyToFree() {
+        return jcailloux::relais::cache::GDSFPolicy::instance().own_left_.ready;
+    }
+
     /// Ticks counted toward the maintenance sweep, by every thread: compare
     /// two readings.
     static uint64_t sweepTicks() {

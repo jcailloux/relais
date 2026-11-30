@@ -199,22 +199,26 @@ class ListMixin : public Base {
     }
 
     /// Enrolled in the maintenance sweep, which drains the modification
-    /// tracker, with or without GDSF.
+    /// tracker, with or without GDSF. The registry's callbacks work on the
+    /// cache they are given, never through listCache(): the maintenance
+    /// thread may call them before this construction ends (see
+    /// cache::detail::RepoRegistryEntry).
     static ListCacheType& listCache() {
         struct Holder {
             std::string name = std::string(Base::name()) + ":list";
             ListCacheType instance{listCacheConfig()};
             Holder() {
                 instance.tier().enroll({
-                    .sweep_fn = +[](long chunk_id) -> size_t {
-                        return listCache().sweep(chunk_id);
+                    .self = &instance,
+                    .sweep_fn = +[](void* self, long chunk_id) -> size_t {
+                        return static_cast<ListCacheType*>(self)->sweep(chunk_id);
                     },
-                    .size_fn = +[]() -> size_t {
-                        return listCache().size();
+                    .size_fn = +[](void* self) -> size_t {
+                        return static_cast<ListCacheType*>(self)->size();
                     },
                     .name = name.c_str(),
-                    .release_fn = +[](size_t n) -> epoch::retired_left {
-                        return listCache().tier().map().releaseRetired(n);
+                    .release_fn = +[](void* self, size_t n) -> epoch::retired_left {
+                        return static_cast<ListCacheType*>(self)->tier().map().releaseRetired(n);
                     }
                 });
             }

@@ -39,7 +39,7 @@ struct Sentinel {
     }
 };
 
-size_t slowSweep(long chunk_id) {
+size_t slowSweep(void*, long chunk_id) {
     g_sweep_entered.store(true);
     g_sweep_entered.notify_all();
     std::this_thread::sleep_for(200ms);
@@ -50,7 +50,7 @@ size_t slowSweep(long chunk_id) {
     return Repo::sweep(chunk_id);
 }
 
-size_t noEntries() { return 0; }
+size_t noEntries(void*) { return 0; }
 
 }  // namespace
 
@@ -58,7 +58,7 @@ int main() {
     static Sentinel sentinel;
 
     Repo::warmup();  // builds the repository's state: entities and list
-    GDSFPolicy::instance().enroll({&slowSweep, &noEntries, "test:slow"});
+    GDSFPolicy::instance().enroll({nullptr, &slowSweep, &noEntries, "test:slow"});
 
     for (uint64_t i = 0; i < GDSFPolicy::kTicksPerSweep; ++i) {
         GDSFPolicy::instance().tickInsertion();

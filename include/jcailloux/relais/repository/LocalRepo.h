@@ -410,8 +410,8 @@ public:
     // Cleanup
     // =========================================================================
 
-    /// Sweep a specific chunk (called by GDSFPolicy::sweep via sweep_fn).
-    /// Returns the entries removed.
+    /// Sweep a specific chunk, for the forced passes (sweepAll, purge), which
+    /// build the state before they ask for one. Returns the entries removed.
     static size_t sweep(long chunk_id) {
         return tier().sweepChunk(chunk_id, noExtraPred).removed;
     }
@@ -599,20 +599,24 @@ private:
     static Notes& notes() { return state().notes; }
 
     /// Cold path: construct CacheTier, register with GDSFPolicy, cache pointer.
+    /// The registry's callbacks work on the state they are given, never
+    /// through state(): the maintenance thread may call them before this
+    /// construction ends (see cache::detail::RepoRegistryEntry).
     [[gnu::noinline]] static State& state_init_slow() {
         struct Holder {
             State instance;
             Holder() {
                 instance.tier.enroll({
-                    .sweep_fn = +[](long chunk_id) -> size_t {
-                        return sweep(chunk_id);
+                    .self = &instance,
+                    .sweep_fn = +[](void* self, long chunk_id) -> size_t {
+                        return static_cast<State*>(self)->tier.sweepChunk(chunk_id, noExtraPred).removed;
                     },
-                    .size_fn = +[]() -> size_t {
-                        return size();
+                    .size_fn = +[](void* self) -> size_t {
+                        return static_cast<State*>(self)->tier.size();
                     },
                     .name = static_cast<const char*>(Name),
-                    .release_fn = +[](size_t n) -> epoch::retired_left {
-                        return tier().map().releaseRetired(n);
+                    .release_fn = +[](void* self, size_t n) -> epoch::retired_left {
+                        return static_cast<State*>(self)->tier.map().releaseRetired(n);
                     }
                 });
                 // Release: publish only after the Tier is fully enrolled.

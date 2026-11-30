@@ -47,6 +47,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <forward_list>
@@ -56,6 +57,7 @@
 #include <map>
 #include <memory>
 #include <memory_resource>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -2042,10 +2044,13 @@ struct GrowthTierHolder {
     GrowthTierHolder() {
         g_growth_tier = new GrowthTier();
         g_growth_tier->enroll({
-            .sweep_fn = +[](long) -> size_t { return 0; },
-            .size_fn = +[]() -> size_t { return 0; },
+            .self = g_growth_tier,
+            .sweep_fn = +[](void*, long) -> size_t { return 0; },
+            .size_fn = +[](void*) -> size_t { return 0; },
             .name = "test:growth",
-            .release_fn = +[](size_t n) { return g_growth_tier->map().releaseRetired(n); },
+            .release_fn = +[](void* self, size_t n) {
+                return static_cast<GrowthTier*>(self)->map().releaseRetired(n);
+            },
         });
     }
     ~GrowthTierHolder() { GDSFPolicy::instance().stopMaintenance(); }
@@ -2452,7 +2457,9 @@ TEST_CASE("GDSF - a long sweep reads the cached bytes again as it goes",
 {
     static std::once_flag enrolled;
     std::call_once(enrolled, [] {
-        GDSFPolicy::instance().enroll({&LongSweepProbe::sweep, &LongSweepProbe::size,
+        GDSFPolicy::instance().enroll({nullptr,
+                                       +[](void*, long chunk) { return LongSweepProbe::sweep(chunk); },
+                                       +[](void*) { return LongSweepProbe::size(); },
                                        "test:long-sweep"});
     });
     auto& policy = GDSFPolicy::instance();
@@ -2466,6 +2473,122 @@ TEST_CASE("GDSF - a long sweep reads the cached bytes again as it goes",
     // compare to the budget follows a long sweep.
     CHECK(LongSweepProbe::read_after.load() - LongSweepProbe::read_before.load()
           == LongSweepProbe::kBytes);
+}
+
+
+// #############################################################################
+//
+//  19h. GDSF - a cache built while the maintenance thread sweeps
+//
+// #############################################################################
+//
+// A cache is built on its first read, in the function-local static of its
+// accessor, and enrolls from its constructor: its release function is
+// published first, then the enrollment waits for the registry, which a sweep
+// holds as it scans. Between two morsels of that sweep, the maintenance thread
+// calls every release function published, the new one included, which works
+// on the cache it was given. Through the accessor, it would wait for the
+// construction, which waits for the sweep: neither would ever go on.
+
+namespace {
+
+/// Repositories no other test reads: their first read is this test's.
+using FirstReadItemRepo = jcailloux::relais::Repo<TestItemEntity, "gdsf:first-read:item", gt::ManualCleanup>;
+using FirstReadListRepo = jcailloux::relais::Repo<TestArticleEntity, "gdsf:first-read:list">;
+
+/// Enrolled with the maintenance thread. Armed, the global sweep that calls
+/// it stays in it, the registry held, until a cache enrolled since has
+/// published its release function; then it does what the maintenance thread
+/// does between two morsels of a sweep, which calls that function.
+struct FirstReadProbe {
+    static inline std::atomic<bool> armed{false};
+    static inline std::atomic<bool> holding{false};
+    static inline std::atomic<bool> released{false};
+    static inline std::atomic<size_t> releases_before{0};
+
+    static size_t sweep(void*, long) {
+        if (!armed.exchange(false)) return 0;
+        holding.store(true);
+        // What the maintenance thread had ready to free goes first: the
+        // release that follows reaches every function within its slice.
+        for (int i = 0; i < 1000 && TestInternals::ownReadyToFree(); ++i)
+            GDSFPolicy::betweenMorsels();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (TestInternals::releaseCount() <= releases_before.load()
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        GDSFPolicy::betweenMorsels();
+        released.store(true);
+        return 0;
+    }
+    static size_t size(void*) { return 0; }
+};
+
+/// Builds a cache for the first time on a thread of its own while the
+/// maintenance thread holds a global sweep (FirstReadProbe). Returns whether
+/// the sweep called the release functions and went on. A construction that
+/// never ends leaves the maintenance thread waiting for it too: the process
+/// could not end either, so it ends here.
+template<typename Build>
+bool builtDuringSweep(Build build) {
+    static_assert(GDSFPolicy::kTicksPerSweep > 0, "the activity asks for the sweep");
+    static std::once_flag enrolled;
+    std::call_once(enrolled, [] {
+        GDSFPolicy::instance().enroll({nullptr, &FirstReadProbe::sweep, &FirstReadProbe::size,
+                                       "test:first-read"});
+    });
+    FirstReadProbe::holding.store(false);
+    FirstReadProbe::released.store(false);
+    FirstReadProbe::releases_before.store(TestInternals::releaseCount());
+    FirstReadProbe::armed.store(true);
+
+    // The activity of a sweep: the maintenance thread sweeps a chunk of every
+    // repository, the registry held.
+    jcailloux::relais::cache::detail::L1Ledger::tick(GDSFPolicy::kTicksPerSweep);
+    GDSFPolicy::instance().decideNow();
+    const auto held_by = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!FirstReadProbe::holding.load() && std::chrono::steady_clock::now() < held_by)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    if (!FirstReadProbe::holding.load()) {
+        FirstReadProbe::armed.store(false);
+        FAIL("no global sweep came");
+    }
+
+    std::atomic<bool> built{false};
+    std::thread builder([&] {
+        build();
+        built.store(true);
+    });
+    const auto built_by = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!built.load() && std::chrono::steady_clock::now() < built_by)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    if (!built.load()) {
+        std::fputs("test_gdsf: a cache built during a sweep and the maintenance thread "
+                   "wait for each other\n", stderr);
+        std::_Exit(1);
+    }
+    builder.join();
+    return FirstReadProbe::released.load();
+}
+
+} // namespace
+
+TEST_CASE("GDSF - a cache built while the maintenance thread sweeps is enrolled",
+          "[gdsf][controller][enroll]")
+{
+    SECTION("[enroll] an entity cache") {
+        const size_t before = TestInternals::releaseCount();
+        CHECK(builtDuringSweep([] { (void)TestInternals::entityMapOf<FirstReadItemRepo>(); }));
+        CHECK(TestInternals::releaseCount() == before + 1);
+        CHECK(FirstReadItemRepo::size() == 0);
+    }
+
+    SECTION("[enroll] a list cache") {
+        const size_t before = TestInternals::releaseCount();
+        CHECK(builtDuringSweep([] { (void)TestInternals::listCacheOf<FirstReadListRepo>(); }));
+        CHECK(TestInternals::releaseCount() == before + 1);
+        CHECK(TestInternals::listCacheSize<FirstReadListRepo>() == 0);
+    }
 }
 
 

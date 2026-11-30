@@ -159,7 +159,13 @@ struct Probe {
         static struct Enrolled {
             Enrolled() {
                 Advancer::ensureStarted();
-                GDSFPolicy::instance().enroll({&sweep, &size, "test:probe", &release});
+                GDSFPolicy::instance().enroll({
+                    nullptr,
+                    +[](void*, long chunk) { return sweep(chunk); },
+                    +[](void*) { return size(); },
+                    "test:probe",
+                    +[](void*, size_t n) { return release(n); },
+                });
             }
             ~Enrolled() { GDSFPolicy::instance().stopMaintenance(); }
         } enrolled;

@@ -539,9 +539,12 @@ public:
     /// bucket overfull asks for the larger version and goes on, its key in
     /// the bucket's overflow list; the maintenance thread makes the version,
     /// links it, and copies the blocks no write copies first. Called once, as
-    /// the tier enrolls, before the map is shared.
+    /// the tier enrolls, before the map is shared. The map is set to grow so
+    /// before the maintenance thread is given it: it steps the tables it has
+    /// at each of its turns, this one from its enrollment on.
     /// Without it, the insertion makes the version itself.
     void growOnMaintenanceThread() {
+        map_.defer_growth(&GDSFPolicy::askForGrowth);
         GDSFPolicy::instance().enrollTable({
             .table = &map_,
             .bytes = +[](void* t) { return static_cast<MapType*>(t)->current_table_bytes(); },
@@ -550,7 +553,6 @@ public:
                 return static_cast<MapType*>(t)->grow_step(may_create, until);
             },
         });
-        map_.defer_growth(&GDSFPolicy::askForGrowth);
     }
 
     /// Compute which chunk a key would fall into (uses ParlayHash's bucket mapping).

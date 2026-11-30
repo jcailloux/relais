@@ -264,16 +264,24 @@ private:
 // Type-erased repo entry for the global registry
 // =========================================================================
 
+// Each callback receives `self`, the cache the entry was enrolled for, and
+// works on it alone: the maintenance thread calls them while it sweeps, the
+// registry held, and a cache is enrolled while it is being built (from its
+// constructor, inside the function-local static its accessor builds it in).
+// A callback that went back through that accessor would wait for the end of
+// the construction, which waits for the registry: neither would ever go on.
+
 struct RepoRegistryEntry {
-    size_t (*sweep_fn)(long chunk_id);  // sweeps the chunk, returns the entries it removed
-    size_t (*size_fn)();              // current L1 cache size (entry count)
-    const char* name;                 // compile-time repo name (for logging)
+    void* self;                                    // the cache enrolled, already built
+    size_t (*sweep_fn)(void* self, long chunk_id); // sweeps the chunk, returns the entries it removed
+    size_t (*size_fn)(void* self);                 // current L1 cache size (entry count)
+    const char* name;                              // compile-time repo name (for logging)
     // Frees up to n blocks from each of the repo's pools of what the calling
     // thread retired there and no reader can still see; returns what its
     // lists there still hold. Called by the maintenance thread, a slice at a
     // time, for what its sweeps retired (see
     // GDSFPolicy::releaseOwnRetiredLocked). Null: nothing to free.
-    epoch::retired_left (*release_fn)(size_t n) = nullptr;
+    epoch::retired_left (*release_fn)(void* self, size_t n) = nullptr;
 };
 
 /// A table whose growth the maintenance thread makes (see
@@ -765,15 +773,15 @@ public:
     // Repo Registry
     // =====================================================================
 
-    /// Register a repo for global coordination (threshold, sweep).
-    /// Called once per LocalRepo instantiation via std::call_once.
-    /// The first enrollment starts the maintenance thread. The owner of an
-    /// entry calls stopMaintenance() before it destroys what its sweep
-    /// touches.
+    /// Register a repo for global coordination (threshold, sweep), from the
+    /// constructor of its cache: the entry's callbacks may be called from
+    /// then on, on the cache it names (see RepoRegistryEntry). The first
+    /// enrollment starts the maintenance thread. The owner of an entry calls
+    /// stopMaintenance() before it destroys what its sweep touches.
     void enroll(detail::RepoRegistryEntry entry) {
         if (entry.release_fn) {
             std::lock_guard lock(releases_mu_);
-            releases_.push_back(entry.release_fn);
+            releases_.push_back({entry.release_fn, entry.self});
         }
         {
             std::unique_lock lock(registry_mutex_);
@@ -991,7 +999,7 @@ private:
         {
             std::shared_lock rlock(registry_mutex_);
             for (const auto& entry : registry_) {
-                entry.sweep_fn(chunk_id);
+                entry.sweep_fn(entry.self, chunk_id);
             }
         }
 
@@ -1237,14 +1245,14 @@ private:
         const auto until = std::chrono::steady_clock::now() + kReleaseSlice;
         epoch::retired_left left{};
         std::lock_guard lock(releases_mu_);
-        for (auto* release : releases_) {
+        for (const auto& release : releases_) {
             if (std::chrono::steady_clock::now() >= until) {
                 left.ready = true;  // not looked at: maybe some
                 break;
             }
             epoch::retired_left repo{};
             do {
-                repo = release(kReleaseBatch);
+                repo = release.fn(release.self, kReleaseBatch);
             } while (repo.ready && std::chrono::steady_clock::now() < until);
             left.ready = left.ready || repo.ready;
             left.waiting = left.waiting || repo.waiting;
@@ -1639,11 +1647,15 @@ private:
     // What the maintenance thread's lists held after its last slice (see
     // releaseOwnRetiredLocked): read and written by that thread alone.
     epoch::retired_left own_left_{};
-    // The release_fn of every repo enrolled with one (see
-    // releaseOwnRetiredLocked): apart from the registry, whose lock a sweep
-    // holds as it scans.
+    // The release_fn of every repo enrolled with one, and the cache it is
+    // called on (see releaseOwnRetiredLocked): apart from the registry, whose
+    // lock a sweep holds as it scans.
+    struct Release {
+        epoch::retired_left (*fn)(void* self, size_t n);
+        void* self;
+    };
     std::mutex releases_mu_;
-    std::vector<epoch::retired_left (*)(size_t)> releases_;
+    std::vector<Release> releases_;
     // Set on the maintenance thread (see betweenMorsels).
     static inline thread_local bool on_maintenance_thread_ = false;
 
