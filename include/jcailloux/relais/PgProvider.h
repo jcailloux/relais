@@ -63,19 +63,29 @@ public:
     static io::Task<io::PgResult> queryParams(
         const char* sql, const io::PgParams& params)
     {
+        return queryParams(sql, params, nullptr);
+    }
+
+    /// queryParams for a statement shape whose server time the L1 weighs its
+    /// entries by (internal): some executions are sent in the shape's timed
+    /// form (see io::detail::StatementCost).
+    static io::Task<io::PgResult> queryParams(
+        const char* sql, const io::PgParams& params, io::detail::StatementCost* cost)
+    {
         if (!pg_query_params_) notAttached("queryParams");
-        return pg_query_params_(sql, params);
+        return pg_query_params_(sql, params, cost);
     }
 
     /// Execute an entity read query — routed through submitEntityRead for
-    /// ANY-array batching. batch_sql is the ANY variant (may be null).
+    /// ANY-array batching. batch_sql is the ANY variant (may be null). `cost`,
+    /// when given, is the read by key's, which some executions time.
     /// @note sql pointers and params must remain valid until co_await completes.
     static io::Task<io::PgResult> entityQueryParams(
         const char* batch_sql, const char* single_sql,
-        const io::PgParams& params)
+        const io::PgParams& params, io::detail::StatementCost* cost = nullptr)
     {
         if (!pg_entity_query_) notAttached("entityQueryParams");
-        return pg_entity_query_(batch_sql, single_sql, params);
+        return pg_entity_query_(batch_sql, single_sql, params, cost);
     }
 
     /// Execute a multi-key entity read (findMany) — one entry carrying N keys,
@@ -84,10 +94,10 @@ public:
     /// @note sql pointers must remain valid until the co_await completes.
     static io::Task<io::PgResult> entityQueryParamsMany(
         const char* batch_sql, const char* single_sql,
-        std::vector<io::PgParams> keys)
+        std::vector<io::PgParams> keys, io::detail::StatementCost* cost = nullptr)
     {
         if (!pg_entity_query_many_) notAttached("entityQueryParamsMany");
-        return pg_entity_query_many_(batch_sql, single_sql, std::move(keys));
+        return pg_entity_query_many_(batch_sql, single_sql, std::move(keys), cost);
     }
 
     /// Submit a write (INSERT/UPDATE/DELETE) on the seq-ordered write path,
@@ -186,24 +196,27 @@ public:
         pg_query_ = [batcher](const char* sql) {
             return batcher->directQuery(sql);
         };
-        pg_query_params_ = [batcher](const char* sql, const io::PgParams& params)
+        pg_query_params_ = [batcher](const char* sql, const io::PgParams& params,
+                                     io::detail::StatementCost* cost)
             -> io::Task<io::PgResult>
         {
-            co_return co_await batcher->submitQueryRead(sql, io::PgParams{params});
+            co_return co_await batcher->submitQueryRead(sql, io::PgParams{params}, cost);
         };
         pg_entity_query_ = [batcher](const char* batch_sql, const char* single_sql,
-                                      const io::PgParams& params)
+                                      const io::PgParams& params,
+                                      io::detail::StatementCost* cost)
             -> io::Task<io::PgResult>
         {
             co_return co_await batcher->submitEntityRead(
-                batch_sql, single_sql, io::PgParams{params});
+                batch_sql, single_sql, io::PgParams{params}, cost);
         };
         pg_entity_query_many_ = [batcher](const char* batch_sql, const char* single_sql,
-                                          std::vector<io::PgParams> keys)
+                                          std::vector<io::PgParams> keys,
+                                          io::detail::StatementCost* cost)
             -> io::Task<io::PgResult>
         {
             co_return co_await batcher->submitEntityReadMany(
-                batch_sql, single_sql, std::move(keys));
+                batch_sql, single_sql, std::move(keys), cost);
         };
         // Return-direct: submitPgWrite already returns Task<io::batch::PgWriteResult>,
         // so no co_await/co_return wrapper — zero added coroutine frame on the write path.
@@ -222,12 +235,13 @@ public:
         pg_query_ = [error](const char*) -> io::Task<io::PgResult> {
             std::rethrow_exception(error);
         };
-        pg_query_params_ = [error](const char*, const io::PgParams&) -> io::Task<io::PgResult> {
-            std::rethrow_exception(error);
-        };
-        pg_entity_query_ = [error](const char*, const char*, const io::PgParams&)
+        pg_query_params_ = [error](const char*, const io::PgParams&, io::detail::StatementCost*)
             -> io::Task<io::PgResult> { std::rethrow_exception(error); };
-        pg_entity_query_many_ = [error](const char*, const char*, std::vector<io::PgParams>)
+        pg_entity_query_ = [error](const char*, const char*, const io::PgParams&,
+                                   io::detail::StatementCost*)
+            -> io::Task<io::PgResult> { std::rethrow_exception(error); };
+        pg_entity_query_many_ = [error](const char*, const char*, std::vector<io::PgParams>,
+                                        io::detail::StatementCost*)
             -> io::Task<io::PgResult> { std::rethrow_exception(error); };
         pg_write_ = [error](const char*, const io::PgParams&, io::batch::WriteMode,
                             io::batch::detail::WriteAffinity) -> io::Task<io::batch::PgWriteResult> {
@@ -251,11 +265,11 @@ public:
 
     using PgQueryFn = std::function<io::Task<io::PgResult>(const char*)>;
     using PgQueryParamsFn = std::function<io::Task<io::PgResult>(
-        const char*, const io::PgParams&)>;
+        const char*, const io::PgParams&, io::detail::StatementCost*)>;
     using PgEntityQueryFn = std::function<io::Task<io::PgResult>(
-        const char*, const char*, const io::PgParams&)>;
+        const char*, const char*, const io::PgParams&, io::detail::StatementCost*)>;
     using PgEntityQueryManyFn = std::function<io::Task<io::PgResult>(
-        const char*, const char*, std::vector<io::PgParams>)>;
+        const char*, const char*, std::vector<io::PgParams>, io::detail::StatementCost*)>;
     using PgWriteFn = std::function<io::Task<io::batch::PgWriteResult>(
         const char*, const io::PgParams&, io::batch::WriteMode,
         io::batch::detail::WriteAffinity)>;

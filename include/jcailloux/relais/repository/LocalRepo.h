@@ -450,9 +450,11 @@ public:
         RELAIS_LOG_DEBUG << name() << ": L1 cache primed";
     }
 
-    /// Current average construction time in us (exposed for testing/debugging).
+    /// The time PostgreSQL takes to read a row by key, in µs, as the L1
+    /// weighs its entries (0 until a read is timed, and without GDSF; for
+    /// testing/debugging).
     static float avgConstructionTime() {
-        return tier().avgCost();
+        return tier().keyReadMicros();
     }
 
 protected:
@@ -504,6 +506,19 @@ protected:
 
     /// Returns the CacheTier singleton.
     static Tier& tier() { return state().tier; }
+
+    /// The cost of the read by key, which some reads time (see
+    /// io::detail::StatementCost); null without GDSF, which weighs nothing.
+    static io::detail::StatementCost* keyReadCost() {
+        if constexpr (Tier::kHasGDSF) {
+            using Mapping = typename E::MappingType;
+            static io::detail::StatementCost* cost = &tier().costs().keyRead(
+                Mapping::SQL::select_by_pk, Mapping::SQL::select_by_pk_batch);
+            return cost;
+        } else {
+            return nullptr;
+        }
+    }
 
     /// Rows an uncertain write may have changed, named by what they satisfied
     /// (`pred`; empty: every row). Until `ticket` settles, a copy the predicate
@@ -811,9 +826,9 @@ private:
         auto hit = co_await tier().findOrFetch(
             id,
             [&id]() -> io::Task<std::optional<E>> {
-                co_return co_await Base::findRaw(id);
+                co_return co_await Base::findRaw(id, keyReadCost());
             },
-            [](const E&, float) -> Metadata { return buildMetadata(); },
+            [](const E&) -> Metadata { return buildMetadata(); },
             FillGate{id, snap}
         );
         if (hit.meta) exemptIfNoted(id, *hit.value, snap);
@@ -830,9 +845,9 @@ private:
         auto hit = co_await tier().findOrFetch(
             id,
             [&id]() -> io::Task<std::optional<E>> {
-                co_return co_await Base::findRaw(id);
+                co_return co_await Base::findRaw(id, keyReadCost());
             },
-            [](const E&, float) -> Metadata { return buildMetadata(); },
+            [](const E&) -> Metadata { return buildMetadata(); },
             FillGate{id, snap}
         );
         if (hit.meta) exemptIfNoted(id, *hit.value, snap);
@@ -848,9 +863,9 @@ private:
         auto hit = co_await tier().findOrFetch(
             id,
             [&id]() -> io::Task<std::optional<E>> {
-                co_return co_await Base::findRaw(id);
+                co_return co_await Base::findRaw(id, keyReadCost());
             },
-            [](const E&, float) -> Metadata { return buildMetadata(); },
+            [](const E&) -> Metadata { return buildMetadata(); },
             FillGate{id, snap}
         );
         if (hit.meta) exemptIfNoted(id, *hit.value, snap);
@@ -880,7 +895,7 @@ private:
         snaps.reserve(missIds.size());
         for (const auto& mid : missIds) snaps.push_back(Recheck::snapshot(mid));
 
-        auto fetched = co_await Base::findManyRaw(missIds);
+        auto fetched = co_await Base::findManyRaw(missIds, keyReadCost());
 
         cache::MultiView<E> view(slot.size());
         view.setGuard(std::move(guard));
@@ -890,8 +905,8 @@ private:
         for (size_t j = 0; j < missU.size(); ++j) {
             if (!fetched[j]) continue;
             const Key& id = missIds[j];
-            // One fetch for many keys: no cost sample for the tier's estimate.
-            auto hit = tier().admitFill(id, *fetched[j], std::nullopt,
+            // Weighed at the read by key's cost: the fetch's time per key.
+            auto hit = tier().admitFill(id, *fetched[j], 0,
                                         [] { return buildMetadata(); },
                                         FillGate{id, snaps[j]});
             if (hit) {

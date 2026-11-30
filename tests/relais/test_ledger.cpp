@@ -1182,7 +1182,7 @@ TEST_CASE("Ledger - a miss counts in its ghost's block, and writes nothing to th
         Recording recording;
         for (size_t i = 0; i < k.pages.size(); ++i) {
             const std::string& key = k.pages[i];
-            auto hit = tier<PageTier>().admitFill(key, pages[i], std::nullopt,
+            auto hit = tier<PageTier>().admitFill(key, pages[i], 0,
                 [&key] { return makePageMetadata(key, 1); });
             REQUIRE_FALSE(hit);
         }
@@ -1214,7 +1214,7 @@ TEST_CASE("Ledger - a miss counts in its ghost's block, and writes nothing to th
                     break;
                 case 1: {
                     Page page = makePage(seedOf(key));  // its blocks in the record
-                    REQUIRE(tier<PageTier>().admitFill(key, page, std::nullopt,
+                    REQUIRE(tier<PageTier>().admitFill(key, page, 0,
                         [&key] { return makePageMetadata(key, 1); }));
                     break;
                 }
@@ -1274,13 +1274,13 @@ jcailloux::relais::io::Task<std::optional<Page>> fetchPage(Gate* gate, int64_t i
 Driver findItem(int64_t key, Gate* gate, ItemTier::Hit* out) {
     *out = co_await tier<ItemTier>().findOrFetch(
         key, [gate, key] { return fetchItem(gate, key); },
-        [](const TestItemEntity&, float) { return CacheMetadata<true, false>{}; });
+        [](const TestItemEntity&) { return CacheMetadata<true, false>{}; });
 }
 
 Driver findPage(const std::string* key, Gate* gate, PageTier::Hit* out) {
     *out = co_await tier<PageTier>().findOrFetch(
         *key, [gate, key] { return fetchPage(gate, seedOf(*key)); },
-        [key](const Page&, float) { return makePageMetadata(*key, 1); });
+        [key](const Page&) { return makePageMetadata(*key, 1); });
 }
 
 }  // namespace
@@ -1361,8 +1361,8 @@ TEST_CASE("Ledger - what a sweep collects is counted while it sweeps", "[ledger]
     }
     balanced(base, "filled");
 
-    tier<ItemTier>().recordCost(500.0f);
-    tier<PageTier>().recordCost(500.0f);
+    tier<ItemTier>().costs().at(0).seed(500.0f);
+    tier<PageTier>().costs().at(0).seed(500.0f);
     TestInternals::setThreshold(1e-6f);
     size_t readings = 0;
     size_t unbalanced = 0;

@@ -22,6 +22,7 @@
 #include "jcailloux/relais/cache/CacheMetadata.h"
 #include "jcailloux/relais/cache/EpochAdvancer.h"
 #include "jcailloux/relais/cache/GDSFPolicy.h"
+#include "jcailloux/relais/cache/ShapeCosts.h"
 #include "jcailloux/relais/cache/TaggedEntry.h"
 #include "jcailloux/relais/runtime/CachedClock.h"
 #include "jcailloux/relais/runtime/RuntimeThread.h"
@@ -51,6 +52,14 @@ concept Expirable = requires(const M& m, uint32_t now_sec) {
     { m.isExpired(now_sec) } -> std::same_as<bool>;
 };
 
+/// Metadata that names the statement shape its entry was read by (a list
+/// page): the entry is weighed at that shape's cost (see ShapeCosts). An
+/// entry whose metadata names none is weighed at shape 0's, the read by key.
+template<typename M>
+concept Shaped = requires(const M& m) {
+    { m.shape } -> std::convertible_to<uint32_t>;
+};
+
 // =============================================================================
 // CacheTier<Key, Value, Metadata> — unified L1 cache with GDSF + ghosts
 // =============================================================================
@@ -73,8 +82,15 @@ concept Expirable = requires(const M& m, uint32_t now_sec) {
 // the L1 holds reported to the L1 ledger (see L1Ledger): the entries and the
 // table, and what the tier keeps beside them, which no score weighs: the
 // values it served without storing them (transientPool), the fetches in
-// flight (one shared state per key and its waiters), and the ghosts a sweep
-// collects in its chunk.
+// flight (one shared state per key and its waiters), the ghosts a sweep
+// collects in its chunk, and the statement shapes its entries are read by.
+//
+// With GDSF, an entry's score is its count × its cost / its bytes. Its cost
+// is the time PostgreSQL takes to execute the statement shape it is read by
+// (see ShapeCosts): the read by key for an entity, its page's statement for a
+// list page, read off some executions of each shape by the server itself.
+// What a miss waits for besides (network, queueing, the batch) is not a cost
+// of the entry: under load it would measure when misses happen.
 //
 
 template<typename Key, typename Value, typename Metadata>
@@ -86,6 +102,17 @@ public:
     static constexpr bool kHasCleanup = kHasGDSF || kHasTTL;
 
     using Map = ChunkMap<Key, Value, Metadata, kHasGhosts, /*CountsBytes=*/kHasGDSF>;
+
+    /// The statement shapes the entries are read by, with their costs (with
+    /// GDSF).
+    struct NoCosts {};
+    using Costs = std::conditional_t<kHasGDSF, ShapeCosts<true>, NoCosts>;
+
+    /// The shape an entry is weighed at (see Shaped).
+    static uint32_t shapeOf([[maybe_unused]] const Metadata& m) noexcept {
+        if constexpr (Shaped<Metadata>) return m.shape;
+        else return 0;
+    }
 
     /// The bytes an entry costs the cache, the denominator of its score: the
     /// entry, and what its key costs the table (Map::slotBytes). A value is
@@ -210,7 +237,7 @@ public:
     typename Map::FindResult storeEntry(const typename Map::hashed_key& hk, const Key& key,
                                         Value&& v, Metadata m, bool viewed) {
         if constexpr (kHasGDSF) {
-            WriteAdmission admit{key, GDSFPolicy::instance(), avg_cost_us_.load(std::memory_order_relaxed)};
+            WriteAdmission admit{key, GDSFPolicy::instance(), costs_};
             auto r = map_.upsert_admitted(key, hk, std::move(v), std::move(m), admit, viewed);
             if (r.was_refused && admit.took_room) admit.policy.giveBackRoom(admit.room_bytes);
             // After the store: the sweep this tick may ask for sees the entry.
@@ -235,7 +262,7 @@ public:
     struct WriteAdmission {
         const Key& key;
         GDSFPolicy& policy;
-        float avg_cost;
+        const Costs& costs;
         bool by_score = policy.isAboveTarget();
         float threshold = by_score ? policy.threshold() : 0.0f;
         uint64_t room_bytes = 0;  // read by room(), with a budget
@@ -252,7 +279,7 @@ public:
         bool keeps(const Metadata& merged, const typename Map::CacheEntry&) const {
             if (!by_score) return true;
             const float score = static_cast<float>(merged.gdsfData().rawCount())
-                              * policy.decayRate() * avg_cost
+                              * policy.decayRate() * costs.micros(shapeOf(merged))
                               / static_cast<float>(std::max<uint64_t>(room_bytes, 1));
             return score >= threshold;
         }
@@ -322,19 +349,19 @@ public:
     ///
     /// Returns the stored entry, `v` moved from; or an empty Hit, `v` left
     /// intact, which the caller serves uncached its own way (transientHit, or
-    /// a view that owns it). `cost_us`, when given, is blended into the tier's
-    /// cost estimate once the gate admits the value, before its score is
-    /// computed. `make_meta()` builds the entry's metadata, only once the
-    /// value is to be stored.
+    /// a view that owns it). `shape` is the statement shape the value was read
+    /// by (see ShapeCosts), whose cost its score takes: 0, the read by key,
+    /// for an entity; the shape the metadata names for a list page.
+    /// `make_meta()` builds the entry's metadata, only once the value is to be
+    /// stored.
     template<typename MakeMeta, typename Gate = AlwaysAdmit>
-    Hit admitFill(const Key& key, Value& v, std::optional<float> cost_us,
+    Hit admitFill(const Key& key, Value& v, [[maybe_unused]] uint32_t shape,
                   MakeMeta&& make_meta, const Gate& gate = {}) {
         if (!gate.admits()) return {};
 
         [[maybe_unused]] uint32_t count = 0;
         [[maybe_unused]] bool has_ghost = false;
         if constexpr (kHasGDSF) {
-            if (cost_us) recordCost(*cost_us);
             auto& policy = GDSFPolicy::instance();
 
             // What the entry would cost (independent of the ghost lookup).
@@ -356,8 +383,8 @@ public:
                 }
             }
 
-            const float avg_cost = avg_cost_us_.load(std::memory_order_relaxed);
-            const float score = static_cast<float>(count) * policy.decayRate() * avg_cost
+            const float score = static_cast<float>(count) * policy.decayRate()
+                              * costs_.micros(shape)
                               / static_cast<float>(std::max(est_bytes, uint32_t{1}));
             const bool qualifies = score >= policy.threshold();
             if (!qualifies || !policy.takeRoom(est_bytes)) {
@@ -420,7 +447,7 @@ public:
     /// Find in cache or fetch asynchronously. Coalescences concurrent misses.
     ///
     /// Fetcher: () -> Task<optional<Value>>
-    /// MetaBuilder: (const Value&, float elapsed_us) -> Metadata
+    /// MetaBuilder: (const Value&) -> Metadata
     /// AdmitGate: the recheck of the fill (see AlwaysAdmit), always-admit by
     ///   default.
     ///
@@ -505,6 +532,9 @@ public:
         GhostCandidates* ghost_candidates = nullptr;
         // The periods of activity since the chunk's last sweep (see ChunkAging).
         Decay decay{};
+        // The cost of the read by key, read as the sweep starts: the cost of
+        // every entry whose metadata names no shape.
+        float key_read_cost = 0.0f;
         // What evicting the entry the predicate weighed last frees, and what
         // the scan selected for eviction frees (GDSFPolicy::recordEvicted),
         // at each one's own count, as the histogram records it.
@@ -544,6 +574,7 @@ public:
                 ctx.ghost_candidates = &candidates;
                 assert(n_chunks <= static_cast<long>(ChunkAging::kChunks));
                 ctx.decay = aging_.sweep(chunk_id);
+                ctx.key_read_cost = costs_.micros(0);
             }
 
             size_t removed = 0;
@@ -660,23 +691,15 @@ public:
         return static_cast<size_t>(map_.size());
     }
 
-    /// Current average construction cost (EMA, microseconds).
-    [[nodiscard]] float avgCost() const {
-        return avg_cost_us_.load(std::memory_order_relaxed);
-    }
+    /// The statement shapes the tier's entries are read by, and their costs
+    /// (with GDSF).
+    [[nodiscard]] auto& costs() requires kHasGDSF { return costs_; }
 
-    /// Record a construction cost measurement (updates EMA).
-    void recordCost(float elapsed_us) {
-        constexpr float kAlpha = 0.1f;  // EMA smoothing: 10% new, 90% history
-        float old_avg = avg_cost_us_.load(std::memory_order_relaxed);
-        float new_avg;
-        if (old_avg == 0.0f) {
-            new_avg = elapsed_us;  // First measurement: seed the EMA
-        } else {
-            new_avg = kAlpha * elapsed_us + (1.0f - kAlpha) * old_avg;
-        }
-        avg_cost_us_.compare_exchange_weak(old_avg, new_avg,
-            std::memory_order_relaxed);
+    /// The cost of shape 0, the read by key, in µs: the time PostgreSQL takes
+    /// to read a row by key (0 until a time is read; always 0 without GDSF).
+    [[nodiscard]] float keyReadMicros() const {
+        if constexpr (kHasGDSF) return costs_.micros(0);
+        else return 0.0f;
     }
 
     /// Transient pool for values returned without caching (ghost REJECT path).
@@ -757,7 +780,7 @@ private:
 
     Map map_;
     [[no_unique_address]] std::conditional_t<kHasGDSF, ChunkAging, NoAging> aging_;
-    std::atomic<float> avg_cost_us_{0.0f};
+    [[no_unique_address]] Costs costs_;
     uint8_t chunk_bits_{0};
     size_t chunk_mask_{0};
 
@@ -860,23 +883,15 @@ private:
     // =========================================================================
 
     /// The miss path of findOrFetch: the fetch, then the admission every fill
-    /// passes (admitFill). The fetch's wall time is the cost sample.
+    /// passes (admitFill), at the cost of the read by key.
     template<typename Fetcher, typename MetaBuilder, typename AdmitGate>
     io::Task<Hit> fetchAndAdmit(const Key& key, Fetcher&& f, MetaBuilder&& mb,
                                 AdmitGate gate) {
-        std::chrono::steady_clock::time_point start{};
-        if constexpr (kHasGDSF) start = std::chrono::steady_clock::now();
         auto opt = co_await f();
         if (!opt) co_return Hit{};
 
-        float elapsed_us = 0.0f;
-        if constexpr (kHasGDSF) {
-            elapsed_us = static_cast<float>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - start).count());
-        }
-        auto hit = admitFill(key, *opt, elapsed_us,
-                             [&] { return mb(std::as_const(*opt), elapsed_us); }, gate);
+        auto hit = admitFill(key, *opt, 0,
+                             [&] { return mb(std::as_const(*opt)); }, gate);
         if (hit) co_return hit;
         co_return transientHit(std::move(*opt));
     }
@@ -905,11 +920,11 @@ private:
                                         std::memory_order_relaxed);
             }
 
-            // Score
+            // Score, at the current cost of the entry's shape.
             size_t entry_bytes = entry.bytes();
             size_t scored = scoredBytes(key, entry_bytes);
-            float avg_cost = avg_cost_us_.load(std::memory_order_relaxed);
-            float score = gdsf.computeScore(avg_cost, scored);
+            const float cost = Shaped<Metadata> ? costs_.micros(shapeOf(meta)) : ctx.key_read_cost;
+            float score = gdsf.computeScore(cost, scored);
 
             // Histogram: what evicting the entry by its score frees, the
             // entry less the block of the ghost it leaves. Its key stays in

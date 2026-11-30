@@ -266,6 +266,7 @@ if(RELAIS_BUILD_TESTS)
     relais_add_test(test_io_context       tests/io/test_io_context.cpp            LABELS "io")
     relais_add_test(test_io_pg_types      tests/io/test_io_pg_types.cpp           LABELS "io")
     relais_add_test(test_number_text      tests/io/test_number_text.cpp           LABELS "io")
+    relais_add_test(test_statement_cost   tests/io/test_statement_cost.cpp        LABELS "io")
     add_test(NAME precaution_sites
              COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
                      -P ${PROJECT_SOURCE_DIR}/cmake/CheckPrecautionSites.cmake)

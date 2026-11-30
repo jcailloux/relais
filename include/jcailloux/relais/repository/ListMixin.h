@@ -3,6 +3,8 @@
 
 #include <cassert>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "jcailloux/relais/io/Task.h"
@@ -983,8 +985,6 @@ protected:
     // =========================================================================
 
     static io::Task<ListResult> cachedListQuery(const ListQuery& query) {
-        using Clock = std::chrono::steady_clock;
-
         // Owned page key, encoded before the first suspension: L1 check and store.
         [[maybe_unused]] std::string page_key;
 
@@ -995,20 +995,15 @@ protected:
                 co_return std::move(cached);
         }
 
-        auto start = Clock::now();
-
         // Generation before any fetch: every modification notified from here on
         // is checked against the page when it is stored.
         [[maybe_unused]] uint32_t fetch_gen = 0;
         if constexpr (kHasL1) fetch_gen = listCache().generation();
 
         // 2. Cache miss — query database
-        auto entities = co_await queryFromDb(query);
+        auto statement = querySql(query);
+        auto entities = co_await queryFromDb(statement);
         auto sort = query.sort().value_or(defaultSortAsListSpec());
-
-        auto elapsed_us = static_cast<float>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                Clock::now() - start).count());
 
         // Build ListWrapper directly from entities
         ListWrapperType wrapper;
@@ -1031,10 +1026,11 @@ protected:
             bounds.is_valid = true;
         }
 
-        // 3. Store in L1 cache or epoch pool
+        // 3. Store in L1 cache or epoch pool, weighed at its shape's cost
         if constexpr (kHasL1) {
             co_return listCache().put(toCacheQuery(query, std::move(page_key)),
-                                      std::move(wrapper), fetch_gen, bounds, elapsed_us);
+                                      std::move(wrapper), fetch_gen, bounds,
+                                      statement.cost ? statement.cost->index() : 0);
         } else {
             co_return makeListView(std::move(wrapper));
         }
@@ -1044,12 +1040,38 @@ protected:
     // Database query — direct SQL via PgClient
     // =========================================================================
 
+    /// A page's statement: its interned text, its parameters, and the cost of
+    /// its shape, which some executions time (with an L1 that weighs its
+    /// pages; null otherwise).
+    struct PageStatement {
+        const char* sql;
+        io::PgParams params;
+        io::detail::StatementCost* cost = nullptr;
+    };
+
+    /// Whether the pages are weighed by the server time of their statement.
+    static constexpr bool kWeighsPages = kHasL1 && HasGDSF;
+
+    /// The interned text of a page statement, and its shape's cost: one entry
+    /// per text on each thread, which names the shape once (see
+    /// cache::detail::ShapeCosts::page).
+    static std::pair<const char*, io::detail::StatementCost*> internPage(std::string sql) {
+        if constexpr (kWeighsPages) {
+            thread_local std::unordered_map<std::string, io::detail::StatementCost*> texts;
+            auto [it, inserted] = texts.try_emplace(std::move(sql), nullptr);
+            if (inserted) it->second = &listCache().tier().costs().page(it->first);
+            return {it->first.c_str(), it->second};
+        } else {
+            return {detail::internSql(std::move(sql)), nullptr};
+        }
+    }
+
     /// The page's statement and its parameters. The text depends only on the
     /// query's shape (active filters, sort, cursor, presence of an offset):
     /// limit and offset are parameters, so a shape is one prepared statement per
     /// connection, and the interned pointer lets identical reads in flight
     /// coalesce.
-    static std::pair<const char*, io::PgParams> querySql(const ListQuery& query) {
+    static PageStatement querySql(const ListQuery& query) {
         // Build WHERE clause from filters
         auto where = list::spec::detail::buildWhereClause<Descriptor>(query.filters());
 
@@ -1139,13 +1161,18 @@ protected:
             where.params.params.push_back(io::detail::PgParam::number(query.offset()));
         }
 
-        return {detail::internSql(std::move(sql)), std::move(where.params)};
+        auto [text, cost] = internPage(std::move(sql));
+        return {text, std::move(where.params), cost};
     }
 
     static io::Task<std::vector<Entity>> queryFromDb(const ListQuery& query) {
+        co_return co_await queryFromDb(querySql(query));
+    }
+
+    static io::Task<std::vector<Entity>> queryFromDb(const PageStatement& statement) {
         try {
-            auto [sql, params] = querySql(query);
-            auto result = co_await PgProvider::queryParams(sql, params);
+            auto result = co_await PgProvider::queryParams(
+                statement.sql, statement.params, statement.cost);
 
             // Build entity vector from rows
             std::vector<Entity> entities;

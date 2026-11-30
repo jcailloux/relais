@@ -112,7 +112,7 @@ TEST_CASE("RecheckGuard - a fill's gate holds around its store", "[recheck][fill
 
     SECTION("no write: stored") {
         std::string v = "fresh";
-        auto hit = tier.admitFill(key, v, std::nullopt, meta, Guard::FillGate{key, snap});
+        auto hit = tier.admitFill(key, v, 0, meta, Guard::FillGate{key, snap});
         REQUIRE(hit);
         CHECK(*hit.value == "fresh");
         CHECK(tier.find(key));
@@ -121,7 +121,7 @@ TEST_CASE("RecheckGuard - a fill's gate holds around its store", "[recheck][fill
     SECTION("a write during the fetch: not stored, the value left to the caller") {
         Guard::bump(key);
         std::string v = "straddled";
-        auto hit = tier.admitFill(key, v, std::nullopt, meta, Guard::FillGate{key, snap});
+        auto hit = tier.admitFill(key, v, 0, meta, Guard::FillGate{key, snap});
         CHECK_FALSE(hit);
         CHECK(v == "straddled");
         CHECK_FALSE(tier.find(key));
@@ -130,7 +130,7 @@ TEST_CASE("RecheckGuard - a fill's gate holds around its store", "[recheck][fill
     SECTION("a write between the first check and the store: evicted again") {
         // The metadata is built after the first check, right before the store.
         std::string v = "raced";
-        auto hit = tier.admitFill(key, v, std::nullopt,
+        auto hit = tier.admitFill(key, v, 0,
                                   [&] { Guard::bump(key); return Metadata{}; },
                                   Guard::FillGate{key, snap});
         REQUIRE(hit);

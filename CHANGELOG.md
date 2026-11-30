@@ -122,6 +122,16 @@
   builds). Past it, a table no longer grows: the keys of a full bucket go on
   in its overflow list, freed as they leave. A table never shrinks: grown for
   many small keys, it could take the whole budget and leave the cache empty.
+- **The L1 weighs an entry by the time PostgreSQL takes to execute the
+  statement that reads it** (GDSF builds): an entity by the read of a row by
+  key, a list page by its own filters, sort and pagination. It weighed every
+  entry of a repository by the wall time of its last misses, which under load
+  measured the wait in the batch, up to 80 times the execution, and gave
+  every page of a list the same cost. PostgreSQL reports the time in one more
+  column, on the first execution of each statement and on one in 100 after
+  it, which costs the server about 0.1 % more on the lightest reads; no
+  extension or privilege is needed. `avgConstructionTime()` returns that time
+  for a read by key.
 
 ### Deprecated
 

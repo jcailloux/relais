@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <fixtures/EpollIoContext.h>
 #include <fixtures/TestConnInfo.h>
@@ -684,6 +685,245 @@ TEST_CASE("Entity read fusion: concurrent find + findMany share one ANY",
     io.runUntil([&] { return done || timeout.timed_out; });
     REQUIRE_FALSE(timeout.timed_out);
     REQUIRE(done);
+}
+
+// =============================================================================
+// Server time (io::detail::StatementCost): a read submitted with its shape's
+// cost is sent in the shape's timed form when the shape asks for it (its first
+// execution, then one in 100). Its waiters receive the rows the plain
+// statement returns, with one more column, last, that nothing reads; an empty
+// page's row of NULLs never reaches them. The time is recorded per key of the
+// statement, sent direct or fused with others into one `= ANY`.
+// =============================================================================
+
+namespace {
+
+using ServerCost = jcailloux::relais::io::detail::StatementCost;
+using jcailloux::relais::io::detail::timedPage;
+using jcailloux::relais::io::detail::timedSelect;
+
+struct TimedOutcome {
+    std::vector<int> ids;
+    int cols = 0;
+    bool error = false;
+};
+
+void recordIds(const PgResult& result, TimedOutcome* out) {
+    out->cols = result.cols();
+    for (int r = 0; r < result.rows(); ++r) out->ids.push_back(result[r].get<int32_t>(0));
+    std::sort(out->ids.begin(), out->ids.end());
+}
+
+DetachedTask timedFindMany(
+    std::shared_ptr<BatchScheduler<Io>> batcher, std::atomic<int>& completed,
+    const char* batch_sql, const char* single_sql,
+    std::vector<int> keys, ServerCost* cost, TimedOutcome* out)
+{
+    try {
+        std::vector<PgParams> kp;
+        kp.reserve(keys.size());
+        for (int k : keys) kp.push_back(PgParams::make(k));
+        recordIds(co_await batcher->submitEntityReadMany(
+                      batch_sql, single_sql, std::move(kp), cost), out);
+    } catch (...) {
+        out->error = true;
+    }
+    ++completed;
+}
+
+DetachedTask timedFind(
+    std::shared_ptr<BatchScheduler<Io>> batcher, std::atomic<int>& completed,
+    const char* batch_sql, const char* single_sql,
+    int key, ServerCost* cost, TimedOutcome* out)
+{
+    try {
+        recordIds(co_await batcher->submitEntityRead(
+                      batch_sql, single_sql, PgParams::make(key), cost), out);
+    } catch (...) {
+        out->error = true;
+    }
+    ++completed;
+}
+
+DetachedTask timedPageRead(
+    std::shared_ptr<BatchScheduler<Io>> batcher, std::atomic<int>& completed,
+    const char* sql, int above, ServerCost* cost, TimedOutcome* out)
+{
+    try {
+        recordIds(co_await batcher->submitQueryRead(sql, PgParams::make(above, 10), cost), out);
+    } catch (...) {
+        out->error = true;
+    }
+    ++completed;
+}
+
+constexpr const char* kCostSingle = "SELECT id, val FROM cost_test WHERE id = $1";
+constexpr const char* kCostAny = "SELECT id, val FROM cost_test WHERE id = ANY($1)";
+constexpr const char* kCostPage = "SELECT * FROM cost_test WHERE val > $1 ORDER BY id LIMIT $2";
+
+/// 2000 absent keys, then the three rows, last in the index: the time on the
+/// last row is the whole execution's, 2003 probes.
+std::vector<int> manyKeys() {
+    std::vector<int> keys;
+    for (int k = -2000; k < 0; ++k) keys.push_back(k);
+    for (int k = 1; k <= 3; ++k) keys.push_back(k);
+    return keys;
+}
+
+/// A pool of one connection (the temp table lives on it), and its table.
+Task<std::shared_ptr<BatchScheduler<Io>>> costScheduler(Io& io, bool bootstrap) {
+    auto pool = co_await PgPool<Io>::create(io, CONNINFO, {.min_connections = 1, .max_connections = 1});
+    auto batcher = std::make_shared<BatchScheduler<Io>>(io, pool, 8);
+    if (bootstrap) co_await bootstrapPg(batcher);
+    co_await batcher->directQuery(
+        "CREATE TEMP TABLE IF NOT EXISTS cost_test (id INT PRIMARY KEY, val INT)");
+    co_await batcher->directQuery("INSERT INTO cost_test VALUES (1,10),(2,20),(3,30)");
+    co_return batcher;
+}
+
+} // anonymous namespace
+
+TEST_CASE("Server time: a findMany sent direct is timed per key, its rows whole",
+          "[io][batch][integration][server-time]")
+{
+    Io io;
+    bool done = false;
+    TimeoutGuard timeout(io);
+    ServerCost alone(0, timedSelect(kCostSingle), timedSelect(kCostAny));
+    ServerCost cost(0, timedSelect(kCostSingle), timedSelect(kCostAny));
+    TimedOutcome one, many;
+
+    auto task = [&]() -> DetachedTask {
+        auto batcher = co_await costScheduler(io, false);  // bootstrapping: direct
+        std::atomic<int> completed{0};
+        timedFind(batcher, completed, kCostAny, kCostSingle, 1, &alone, &one);
+        while (completed.load() < 1) co_await YieldAwaiter{io};
+        timedFindMany(batcher, completed, kCostAny, kCostSingle, manyKeys(), &cost, &many);
+        while (completed.load() < 2) co_await YieldAwaiter{io};
+        done = true;
+    };
+    task();
+    io.runUntil([&] { return done || timeout.timed_out; });
+    REQUIRE_FALSE(timeout.timed_out);
+
+    REQUIRE_FALSE(one.error);
+    REQUIRE_FALSE(many.error);
+    CHECK(one.ids == std::vector<int>{1});
+    CHECK(many.ids == std::vector<int>{1, 2, 3});
+    CHECK(many.cols == 3);  // the time, last, read by nothing
+    REQUIRE(alone.timed());
+    REQUIRE(cost.timed());
+    // Per key, a fraction of a key read alone (which pays the execution's
+    // fixed part); the execution's whole time is well above one.
+    INFO("alone: " << alone.micros() << " us, per key of 2003: " << cost.micros() << " us");
+    CHECK(cost.micros() > 0.0f);
+    CHECK(cost.micros() * 5 < alone.micros());
+}
+
+TEST_CASE("Server time: a fused read is timed per distinct key of its ANY",
+          "[io][batch][integration][server-time]")
+{
+    Io io;
+    bool done = false;
+    TimeoutGuard timeout(io);
+    ServerCost alone(0, timedSelect(kCostSingle), timedSelect(kCostAny));
+    ServerCost cost(0, timedSelect(kCostSingle), timedSelect(kCostAny));
+    TimedOutcome lone, many, one;
+
+    auto task = [&]() -> DetachedTask {
+        auto batcher = co_await costScheduler(io, true);
+        std::atomic<int> completed{0};
+        // A key read alone, direct.
+        timedFind(batcher, completed, kCostAny, kCostSingle, 1, &alone, &lone);
+        while (completed.load() < 1) co_await YieldAwaiter{io};
+        // The first read goes direct; the next two fuse into one ANY of the
+        // 2003 distinct keys (key 2 is both's).
+        concurrentRead(batcher, completed, 7);
+        timedFindMany(batcher, completed, kCostAny, kCostSingle, manyKeys(), &cost, &many);
+        timedFind(batcher, completed, kCostAny, kCostSingle, 2, &cost, &one);
+        while (completed.load() < 4) co_await YieldAwaiter{io};
+        done = true;
+    };
+    task();
+    io.runUntil([&] { return done || timeout.timed_out; });
+    REQUIRE_FALSE(timeout.timed_out);
+
+    REQUIRE_FALSE(many.error);
+    REQUIRE_FALSE(one.error);
+    CHECK(many.ids == std::vector<int>{1, 2, 3});
+    CHECK(one.ids == std::vector<int>{2});
+    REQUIRE(alone.timed());
+    REQUIRE(cost.timed());
+    INFO("alone: " << alone.micros() << " us, per key of 2003: " << cost.micros() << " us");
+    CHECK(cost.micros() > 0.0f);
+    CHECK(cost.micros() * 5 < alone.micros());
+}
+
+TEST_CASE("Server time: an empty page's row of NULLs never reaches its waiter",
+          "[io][batch][integration][server-time]")
+{
+    const bool bootstrap = GENERATE(false, true);  // direct, then batched
+    Io io;
+    bool done = false;
+    TimeoutGuard timeout(io);
+    ServerCost empty_cost(1, timedPage(kCostPage), {});
+    ServerCost rows_cost(2, timedPage(kCostPage), {});
+    TimedOutcome empty, rows;
+
+    auto task = [&]() -> DetachedTask {
+        auto batcher = co_await costScheduler(io, bootstrap);
+        std::atomic<int> completed{0};
+        if (bootstrap) concurrentRead(batcher, completed, 7);  // goes direct
+        timedPageRead(batcher, completed, kCostPage, 1000, &empty_cost, &empty);
+        timedPageRead(batcher, completed, kCostPage, 15, &rows_cost, &rows);
+        while (completed.load() < (bootstrap ? 3 : 2)) co_await YieldAwaiter{io};
+        done = true;
+    };
+    task();
+    io.runUntil([&] { return done || timeout.timed_out; });
+    REQUIRE_FALSE(timeout.timed_out);
+
+    INFO((bootstrap ? "batched" : "direct"));
+    REQUIRE_FALSE(empty.error);
+    REQUIRE_FALSE(rows.error);
+    CHECK(empty.ids.empty());
+    CHECK(rows.ids == std::vector<int>{2, 3});
+    CHECK(rows.cols == 3);
+    CHECK(empty_cost.timed());
+    CHECK(rows_cost.timed());
+}
+
+TEST_CASE("Server time: a timed shape sends its plain statement but one time in 100",
+          "[io][batch][integration][server-time]")
+{
+    Io io;
+    bool done = false;
+    TimeoutGuard timeout(io, std::chrono::seconds(30));
+    ServerCost cost(0, timedSelect(kCostSingle), timedSelect(kCostAny));
+    constexpr int kReads = 200;
+    int timed = 0, plain = 0, first_cols = 0;
+
+    auto task = [&]() -> DetachedTask {
+        auto batcher = co_await costScheduler(io, false);
+        // The first read of the shape is timed.
+        auto first = co_await batcher->submitEntityRead(kCostAny, kCostSingle, PgParams::make(1), &cost);
+        first_cols = first.cols();
+        for (int i = 0; i < kReads; ++i) {
+            auto r = co_await batcher->submitEntityRead(kCostAny, kCostSingle, PgParams::make(1), &cost);
+            (r.cols() == 3 ? timed : plain) += 1;
+        }
+        done = true;
+    };
+    task();
+    io.runUntil([&] { return done || timeout.timed_out; });
+    REQUIRE_FALSE(timeout.timed_out);
+
+    CHECK(first_cols == 3);
+    CHECK(cost.timed());
+    // 2 expected of 200: more than 12 has a probability under 1e-5.
+    INFO("timed " << timed << ", plain " << plain);
+    CHECK(timed + plain == kReads);
+    CHECK(timed <= 12);
 }
 
 // =============================================================================

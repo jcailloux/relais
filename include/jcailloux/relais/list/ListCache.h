@@ -121,7 +121,9 @@ struct ListCacheMetadataImpl : cache::detail::CacheMetadata<true, true> {
     std::atomic<uint32_t> stored_generation{0};
     SortBounds sort_bounds;
     uint16_t result_count{0};
-    float construction_time_us{0.0f};  // diagnostics only
+    // The statement shape the page was read by: the page is weighed at that
+    // shape's current cost (see cache::detail::ShapeCosts).
+    uint32_t shape{0};
 
     ListCacheMetadataImpl() = default;
 
@@ -129,13 +131,13 @@ struct ListCacheMetadataImpl : cache::detail::CacheMetadata<true, true> {
                           uint32_t gen,
                           uint32_t ttl_expiration,
                           SortBounds bounds, uint16_t count,
-                          float cost_us = 0.0f)
+                          uint32_t shape_index = 0)
         : Base(cache::detail::GDSFScoreData::kCountScale, ttl_expiration)
         , query(std::move(q))
         , stored_generation(gen)
         , sort_bounds(bounds)
         , result_count(count)
-        , construction_time_us(cost_us)
+        , shape(shape_index)
     {}
 
     /// Takes over the count of the page this one replaces (see
@@ -151,7 +153,7 @@ struct ListCacheMetadataImpl : cache::detail::CacheMetadata<true, true> {
         , stored_generation(o.stored_generation.load(std::memory_order_relaxed))
         , sort_bounds(o.sort_bounds)
         , result_count(o.result_count)
-        , construction_time_us(o.construction_time_us)
+        , shape(o.shape)
     {}
 
     ListCacheMetadataImpl& operator=(ListCacheMetadataImpl&& o) noexcept {
@@ -161,7 +163,7 @@ struct ListCacheMetadataImpl : cache::detail::CacheMetadata<true, true> {
                                 std::memory_order_relaxed);
         sort_bounds = o.sort_bounds;
         result_count = o.result_count;
-        construction_time_us = o.construction_time_us;
+        shape = o.shape;
         return *this;
     }
 
@@ -314,8 +316,9 @@ public:
     }
 
     /// Store a page read from the database, through the admission every fill
-    /// passes (see CacheTier::admitFill), with optional sort bounds and its
-    /// construction cost (the tier's cost sample). `fetch_gen` is
+    /// passes (see CacheTier::admitFill), with optional sort bounds and the
+    /// index of the statement shape it was read by (costs()), at whose cost
+    /// it is weighed. `fetch_gen` is
     /// generation(), read before the page was fetched: every modification
     /// notified since must be able to invalidate it. A page read from the
     /// database reflects every modification notified before (they are notified
@@ -334,13 +337,12 @@ public:
     /// store (the seq_cst fence admitFill places before the check, seq_cst
     /// generation bump, seq_cst cutoff read and fence in sweep()).
     ResultView put(const Query& query, Result result, uint32_t fetch_gen,
-                   SortBounds bounds = {}, float construction_time_us = 0.0f) {
-        auto hit = tier_.admitFill(query.cacheKey(), result, construction_time_us,
+                   SortBounds bounds = {}, uint32_t shape = 0) {
+        auto hit = tier_.admitFill(query.cacheKey(), result, shape,
             [&] {
                 const uint32_t now_sec = runtime::detail::CachedClock::now();
                 return MetadataImpl(query, fetch_gen, now_sec + config_.default_ttl_sec, bounds,
-                                    static_cast<uint16_t>(result.items.size()),
-                                    construction_time_us);
+                                    static_cast<uint16_t>(result.items.size()), shape);
             },
             FetchGate{*this, fetch_gen});
         if (!hit) hit = tier_.transientHit(std::move(result));

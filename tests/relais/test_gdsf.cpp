@@ -470,37 +470,266 @@ TEST_CASE("GDSF - eviction decisions",
 
 // #############################################################################
 //
-//  4. GDSF - avg_construction_time (EMA)
+//  4. GDSF - the cost of a miss: the server's time per statement shape
 //
 // #############################################################################
+//
+// An entry is weighed at the time PostgreSQL takes to execute the statement it
+// is read by (io::detail::StatementCost): the read by key for an entity, its
+// page's statement for a list page, timed on the first execution of a shape,
+// then on one in 100. The pieces alone: test_statement_cost; the timed forms
+// through the scheduler, direct and fused: test_batch_scheduler_integration,
+// "[server-time]".
 
-TEST_CASE("GDSF - avg_construction_time (EMA)",
-          "[integration][db][gdsf][construction-time]")
+namespace {
+
+namespace shape_spec = jcailloux::relais::list::spec;
+using ShapePageParams = shape_spec::ListQueryParams<TestArticleListDecl>;
+using jcailloux::relais::list::SortDirection;
+
+/// The page of the articles of `category`, by view count in `direction`: one
+/// statement shape per direction.
+auto shapePage(const std::string& category, SortDirection direction = SortDirection::Desc) {
+    ShapePageParams p;
+    p.limit = 10;
+    p.filters.get<"category">() = category;
+    p.sort = jcailloux::relais::list::SortSpec<size_t>{1, direction};
+    return shape_spec::seal<TestArticleListDecl>(std::move(p));
+}
+
+/// The plan of `sql` on `params`, as the node lines of EXPLAIN (COSTS OFF),
+/// top down.
+std::vector<std::string> planNodes(const std::string& sql, const jcailloux::relais::io::PgParams& params) {
+    const std::string text = "EXPLAIN (COSTS OFF) " + sql;
+    auto r = sync(relais_test::detail::testPg()->queryParams(text.c_str(), params));
+    std::vector<std::string> nodes;
+    for (int i = 0; i < r.rows(); ++i) {
+        const std::string line(r[i].rawValue(0));
+        if (i == 0) { nodes.push_back(line); continue; }
+        if (const size_t arrow = line.find("->  "); arrow != std::string::npos)
+            nodes.push_back(line.substr(arrow + 4));
+    }
+    return nodes;
+}
+
+/// The statement shape a cached page names.
+template<typename Map>
+uint32_t pageShape(Map& map, const std::string& key) {
+    auto r = map.find(key);
+    REQUIRE(r);
+    REQUIRE_FALSE(r.isGhost());
+    return r.asReal()->metadata.shape;
+}
+
+/// What the L1 holds under a page's key.
+enum class Held { absent, ghost, entry };
+template<typename Map>
+Held held(Map& map, const std::string& key) {
+    auto r = map.find(key);
+    if (!r) return Held::absent;
+    return r.isGhost() ? Held::ghost : Held::entry;
+}
+
+} // namespace
+
+TEST_CASE("GDSF - an entity is weighed at the server's time to read a row by key",
+          "[integration][db][gdsf][shape-cost]")
 {
     TransactionGuard tx;
     resetRepos<GDSFItemRepo>();
+    auto& cost = TestInternals::keyReadCost<GDSFItemRepo>();
+    REQUIRE_FALSE(cost.timed());
 
-    SECTION("[ema] EMA seeded on first miss, updated on subsequent misses") {
-        auto id1 = insertTestItem("ema_item1", 10);
-        auto id2 = insertTestItem("ema_item2", 20);
+    SECTION("[shape-cost] the first read times it; the row comes back whole") {
+        const int64_t id = insertTestItem("cost_item", 17);
+        auto item = sync(GDSFItemRepo::find(id));
+        REQUIRE(item);
+        CHECK(item->name == "cost_item");
+        CHECK(item->value == 17);
+        CHECK(cost.timed());
+        const float us = GDSFItemRepo::avgConstructionTime();
+        INFO("read by key: " << us << " us");
+        CHECK(us > 0.0f);
+        CHECK(us < 100'000.0f);
+    }
 
-        // First L1 miss seeds the EMA
-        sync(GDSFItemRepo::find(id1));
-        float after_first = GDSFItemRepo::avgConstructionTime();
-        REQUIRE(after_first > 0.0f);
+    SECTION("[shape-cost] a findMany is timed per key it reads") {
+        // A read of one key, timed: the time of one key read alone.
+        const int64_t one = insertTestItem("cost_one", 1);
+        REQUIRE(sync(GDSFItemRepo::find(one)));
+        REQUIRE(cost.timed());
+        const float alone = cost.micros();
 
-        // Evict and re-fetch to trigger a second L1 miss
-        TestInternals::evict<GDSFItemRepo>(id1);
-        sync(GDSFItemRepo::find(id1));
-        float after_second = GDSFItemRepo::avgConstructionTime();
+        // 2000 absent keys, then three rows, last in the index: the time on
+        // the last row is the whole execution's, 2003 keys read.
+        std::vector<int64_t> ids;
+        for (int64_t k = -2000; k < 0; ++k) ids.push_back(k);
+        for (int i = 0; i < 3; ++i) ids.push_back(insertTestItem("cost_many_" + std::to_string(i), i));
+        cost.forget();
+        auto many = sync(GDSFItemRepo::findMany(std::span<const int64_t>(ids)));
+        REQUIRE(many.size() == ids.size());
+        for (size_t i = 2000; i < ids.size(); ++i) REQUIRE(many.has(i));
+        CHECK_FALSE(many.has(0));
+        REQUIRE(cost.timed());
+        // Per key, a fraction of a key read alone (which pays the execution's
+        // fixed part); the execution's whole time is well above one.
+        INFO("alone: " << alone << " us, per key of 2003: " << cost.micros() << " us");
+        CHECK(cost.micros() > 0.0f);
+        CHECK(cost.micros() * 5 < alone);
+    }
 
-        // EMA should have updated (alpha=0.1 blend)
-        REQUIRE(after_second > 0.0f);
+    SECTION("[shape-cost] the timed form runs the plan of the plain read") {
+        const int64_t id = insertTestItem("cost_plan", 1);
+        const auto params = jcailloux::relais::io::PgParams::fromKey(id);
+        using Mapping = TestItemEntity::MappingType;
+        CHECK(planNodes(cost.timedSingle(), params) == planNodes(Mapping::SQL::select_by_pk, params));
+    }
+}
 
-        // Third miss with a different entity
-        sync(GDSFItemRepo::find(id2));
-        float after_third = GDSFItemRepo::avgConstructionTime();
-        REQUIRE(after_third > 0.0f);
+TEST_CASE("GDSF - a list page is weighed at the server's time of its shape",
+          "[integration][db][gdsf][shape-cost]")
+{
+    TransactionGuard tx;
+    TestInternals::resetListCacheState<TestArticleListRepo>();
+    const auto author = insertTestUser("shape_author", "shape@test.com", 0);
+    for (int vc = 10; vc <= 30; vc += 10)
+        insertTestArticle("shape_cost", author, "shape_" + std::to_string(vc), vc);
+    auto& pages = TestInternals::listMapOf<TestArticleListRepo>();
+
+    SECTION("[shape-cost] a page keeps the index of its shape, timed on its first execution") {
+        const auto desc = shapePage("shape_cost");
+        const auto asc = shapePage("shape_cost", SortDirection::Asc);
+        auto& desc_cost = TestInternals::listPageCost<TestArticleListRepo>(desc);
+        auto& asc_cost = TestInternals::listPageCost<TestArticleListRepo>(asc);
+        REQUIRE(&desc_cost != &asc_cost);
+        CHECK(desc_cost.index() >= 1);  // 0: the read by key
+        CHECK(asc_cost.index() >= 1);
+        desc_cost.forget();
+        asc_cost.forget();
+
+        REQUIRE(sync(TestArticleListRepo::query(desc))->size() == 3);
+        REQUIRE(sync(TestArticleListRepo::query(asc))->size() == 3);
+        CHECK(desc_cost.timed());
+        CHECK(asc_cost.timed());
+        INFO("desc " << desc_cost.micros() << " us, asc " << asc_cost.micros() << " us");
+        CHECK(desc_cost.micros() > 0.0f);
+        CHECK(asc_cost.micros() > 0.0f);
+        CHECK(pageShape(pages, desc.cacheKey()) == desc_cost.index());
+        CHECK(pageShape(pages, asc.cacheKey()) == asc_cost.index());
+    }
+
+    SECTION("[shape-cost] an empty page reads as the plain statement does, and is timed") {
+        const auto none = shapePage("shape_cost_none");
+        auto& cost = TestInternals::listPageCost<TestArticleListRepo>(none);
+        cost.forget();
+        auto rows = sync(TestArticleListRepo::query(none));
+        REQUIRE(rows);
+        CHECK(rows->size() == 0);
+        CHECK(rows->next_cursor.empty());
+        CHECK(cost.timed());
+        CHECK(cost.micros() > 0.0f);
+    }
+
+    SECTION("[shape-cost] a timed page holds the rows and cursor of the plain one") {
+        // Twelve rows: a full first page of ten, with a cursor.
+        for (int vc = 40; vc <= 120; vc += 10)
+            insertTestArticle("shape_cost", author, "shape_" + std::to_string(vc), vc);
+        const auto page = shapePage("shape_cost");
+        auto& cost = TestInternals::listPageCost<TestArticleListRepo>(page);
+
+        cost.forget();
+        auto timed = sync(TestArticleListRepo::query(page));
+        REQUIRE(cost.timed());
+        TestInternals::resetListCacheState<TestArticleListRepo>();
+        // Timed again one time in 100: the rows are the same either way.
+        auto plain = sync(TestArticleListRepo::query(page));
+        REQUIRE(timed);
+        REQUIRE(plain);
+        REQUIRE(timed->size() == 10);
+        REQUIRE(plain->size() == 10);
+        for (size_t i = 0; i < 10; ++i) {
+            CHECK(timed->items[i].id == plain->items[i].id);
+            CHECK(timed->items[i].title == plain->items[i].title);
+        }
+        CHECK(timed->items.front().title == "shape_120");
+        CHECK(timed->items.back().title == "shape_30");
+        CHECK_FALSE(timed->next_cursor.empty());
+        CHECK(timed->next_cursor == plain->next_cursor);
+    }
+
+    SECTION("[shape-cost] the timed form runs the plan of the plain page") {
+        const auto page = shapePage("shape_cost");
+        auto [sql, params] = TestInternals::listQuerySql<TestArticleListRepo>(page);
+        auto& cost = TestInternals::listPageCost<TestArticleListRepo>(page);
+        auto plain = planNodes(sql, params);
+        auto expected = std::vector<std::string>{"Nested Loop Left Join", "Result"};
+        expected.insert(expected.end(), plain.begin(), plain.end());
+        INFO("plain plan: " << Catch::StringMaker<std::vector<std::string>>::convert(plain));
+        CHECK(planNodes(cost.timedSingle(), params) == expected);
+    }
+}
+
+TEST_CASE("GDSF - a page's score takes the current cost of its shape",
+          "[integration][db][gdsf][shape-cost]")
+{
+    TransactionGuard tx;
+    // The threshold set here stays: no sweep but the test's.
+    TestInternals::PauseController pause;
+    TestInternals::resetListCacheState<TestArticleListRepo>();
+    // The test's sweeps retire on this thread, which retires nothing in the
+    // pages' pools after: what they evicted would stay in transit, and lower
+    // the sweeps' target for the tests that follow. Freed on the way out.
+    struct Restore {
+        ~Restore() {
+            TestInternals::setThreshold(0.0f);
+            TestInternals::resetListCacheState<TestArticleListRepo>();
+            TestInternals::freeRetired(TestInternals::listMapOf<TestArticleListRepo>());
+        }
+    } restore;
+
+    const auto author = insertTestUser("score_author", "score@test.com", 0);
+    for (int vc = 10; vc <= 30; vc += 10)
+        insertTestArticle("shape_score", author, "score_" + std::to_string(vc), vc);
+    // Same rows, two shapes: a page by view count descending, one ascending.
+    const auto dear = shapePage("shape_score");
+    const auto cheap = shapePage("shape_score", SortDirection::Asc);
+    auto& dear_cost = TestInternals::listPageCost<TestArticleListRepo>(dear);
+    auto& cheap_cost = TestInternals::listPageCost<TestArticleListRepo>(cheap);
+    // A page's score is about 16 × its cost / 2 KB: 8000 at 1 s, 1e-5 at 1 ns.
+    dear_cost.seed(1e6f);
+    cheap_cost.seed(1e-3f);
+    auto& pages = TestInternals::listMapOf<TestArticleListRepo>();
+
+    SECTION("[shape-cost] the admission scores a page at its shape's cost") {
+        TestInternals::setThreshold(1.0f);
+        REQUIRE(sync(TestArticleListRepo::query(dear))->size() == 3);
+        REQUIRE(sync(TestArticleListRepo::query(cheap))->size() == 3);
+        CHECK(held(pages, dear.cacheKey()) == Held::entry);
+        CHECK(held(pages, cheap.cacheKey()) == Held::ghost);
+    }
+
+    SECTION("[shape-cost] the sweep scores a page at its shape's cost as it runs") {
+        TestInternals::setThreshold(0.0f);
+        REQUIRE(sync(TestArticleListRepo::query(dear))->size() == 3);
+        REQUIRE(sync(TestArticleListRepo::query(cheap))->size() == 3);
+        REQUIRE(held(pages, dear.cacheKey()) == Held::entry);
+        REQUIRE(held(pages, cheap.cacheKey()) == Held::entry);
+
+        auto& lists = TestInternals::listCacheOf<TestArticleListRepo>();
+        TestInternals::startTierAgingNow(lists.tier());
+        auto sweepAll = [&] {
+            for (long c = 0; c < static_cast<long>(lists.ChunkCount); ++c) (void)lists.sweep(c);
+        };
+        TestInternals::setThreshold(1.0f);
+        sweepAll();
+        CHECK(held(pages, dear.cacheKey()) == Held::entry);
+        CHECK(held(pages, cheap.cacheKey()) == Held::ghost);
+
+        // The page stored dear is now cheap: the next sweep reads its new cost.
+        dear_cost.seed(1e-3f);
+        TestInternals::startTierAgingNow(lists.tier());
+        sweepAll();
+        CHECK(held(pages, dear.cacheKey()) == Held::ghost);
     }
 }
 

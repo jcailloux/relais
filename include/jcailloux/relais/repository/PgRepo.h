@@ -771,12 +771,15 @@ protected:
     // =====================================================================
 
     /// Find by ID, returning entity by value (no pool/view allocation).
-    /// Routes through submitEntityRead for ANY-array batching.
-    static io::Task<std::optional<E>> findRaw(const Key& id) {
+    /// Routes through submitEntityRead for ANY-array batching. `cost`, given
+    /// by an L1 that weighs its entries, is the read by key's, which some
+    /// executions time (see io::detail::StatementCost).
+    static io::Task<std::optional<E>> findRaw(const Key& id,
+                                              io::detail::StatementCost* cost = nullptr) {
         auto params = io::PgParams::fromKey(id);
         auto result = co_await PgProvider::entityQueryParams(
             Mapping::SQL::select_by_pk_batch,
-            Mapping::SQL::select_by_pk, params);
+            Mapping::SQL::select_by_pk, params, cost);
         // A successful empty result means "absent"; any DB error propagates so a
         // read timeout / DB-down is never confused with a missing row.
         if (result.empty()) co_return std::nullopt;
@@ -813,8 +816,9 @@ protected:
     /// concurrent single finds into a single deduplicated ANY (K segments → 1),
     /// while remaining one alloc / one frame for the isolated findMany.
     /// Precondition: ids already deduplicated (dedup lives at the public entry,
-    /// findMany); no re-dedup here.
-    static io::Task<std::vector<std::optional<E>>> findManyRaw(std::span<const Key> ids) {
+    /// findMany); no re-dedup here. `cost`: as findRaw's.
+    static io::Task<std::vector<std::optional<E>>> findManyRaw(
+        std::span<const Key> ids, io::detail::StatementCost* cost = nullptr) {
         std::vector<std::optional<E>> out(ids.size());
         if (ids.empty()) co_return out;
 
@@ -830,7 +834,7 @@ protected:
         // vector that a caller could not tell apart from a genuine no-match.
         auto result = co_await PgProvider::entityQueryParamsMany(
             Mapping::SQL::select_by_pk_batch,
-            Mapping::SQL::select_by_pk, std::move(keyParams));
+            Mapping::SQL::select_by_pk, std::move(keyParams), cost);
 
         // ANY returns rows unordered and omits absent ids — match each row
         // back to its requested position by primary key (mirrors

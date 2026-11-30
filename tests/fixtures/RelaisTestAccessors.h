@@ -213,7 +213,27 @@ struct TestInternals {
     /// The statement and parameters a list page read sends to PostgreSQL.
     template<typename Repo, typename Query>
     static auto listQuerySql(const Query& query) {
-        return Repo::querySql(query);
+        auto st = Repo::querySql(query);
+        return std::pair{st.sql, std::move(st.params)};
+    }
+
+    /// The cost of the statement shape a list page read sends (see
+    /// io::detail::StatementCost), with GDSF.
+    template<typename Repo, typename Query>
+    static auto& listPageCost(const Query& query) {
+        return *Repo::querySql(query).cost;
+    }
+
+    /// The table of costs of a repo's list pages.
+    template<typename Repo>
+    static auto& listShapeCosts() {
+        return Repo::listCache().tier().costs();
+    }
+
+    /// The cost of a repo's read by key (shape 0 of its tier).
+    template<typename Repo>
+    static auto& keyReadCost() {
+        return *Repo::keyReadCost();
     }
 
     /// Direct L1 cache get — bypasses coroutine overhead.
@@ -722,10 +742,12 @@ struct TestInternals {
         for (auto& aged_to : tier.aging_.aged_to) aged_to.store(now, std::memory_order_relaxed);
     }
 
-    /// Reset per-repo GDSF state (avg_construction_time).
+    /// Reset per-repo GDSF state: the read by key's cost is forgotten, the
+    /// next read times it again.
     template<typename Repo>
     static void resetRepoGDSFState() {
-        Repo::tier().avg_cost_us_.store(0.0f, std::memory_order_relaxed);
+        if constexpr (std::remove_reference_t<decltype(Repo::tier())>::kHasGDSF)
+            Repo::tier().costs().at(0).forget();
     }
 
     /// Type-erased GDSF metadata for test assertions.
@@ -892,10 +914,10 @@ struct TestInternals {
         return jcailloux::relais::cache::detail::L1Ledger::shareLeft();
     }
 
-    /// Seed the average construction time for a repo (test-only).
+    /// Seed the cost of a repo's read by key, as if timed (test-only).
     template<typename Repo>
     static void seedAvgConstructionTime(float us) {
-        Repo::tier().avg_cost_us_.store(us, std::memory_order_relaxed);
+        Repo::tier().costs().at(0).seed(us);
     }
 
 private:

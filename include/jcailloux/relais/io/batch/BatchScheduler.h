@@ -23,6 +23,7 @@
 #include "jcailloux/relais/io/pg/PgResult.h"
 #include "jcailloux/relais/io/pg/PgParams.h"
 #include "jcailloux/relais/io/pg/SettleQueue.h"
+#include "jcailloux/relais/io/pg/StatementCost.h"
 #include "jcailloux/relais/io/batch/TimingEstimator.h"
 #include "jcailloux/relais/io/batch/WriteAffinity.h"
 
@@ -44,6 +45,11 @@ namespace jcailloux::relais::io::batch {
 // - Writes: pipelined with sync after each, preserving sequence order.
 // - Coalescing: identical queries share the same result, in a batch or with
 //   the direct read in flight.
+// - Server time: a read submitted with its shape's cost (StatementCost: the
+//   L1 weighs its entries by it) is sent in the shape's timed form when the
+//   shape asks for it (the first execution, then one in 100); the time is
+//   read off the result, per key of the statement (an `= ANY` read of many
+//   keys reports them all), before the result reaches any waiter.
 //
 // Budget: one ConcurrencyGate caps the PG sends in flight, reads and writes
 // together.
@@ -105,11 +111,13 @@ public:
     /// batch_sql: SELECT ... WHERE pk = ANY($1) — null means use single_sql.
     /// single_sql: SELECT ... WHERE pk = $1 (fallback / prepare).
     /// key_params: parameters for the primary key.
+    /// cost: the shape's cost, which some executions time (null: none).
     Task<PgResult> submitEntityRead(const char* batch_sql, const char* single_sql,
-                                     PgParams key_params) {
+                                     PgParams key_params,
+                                     io::detail::StatementCost* cost = nullptr) {
         if (!batch_sql) {
             // No batch SQL available — submit as a regular query read
-            co_return co_await submitQueryRead(single_sql, std::move(key_params));
+            co_return co_await submitQueryRead(single_sql, std::move(key_params), cost);
         }
 
         PgReadEntry entry;
@@ -117,6 +125,7 @@ public:
         entry.single_sql = single_sql;
         entry.params = std::move(key_params);
         entry.is_entity = true;
+        entry.cost = cost;
 
         co_return co_await submitPgRead(std::move(entry));
     }
@@ -129,23 +138,28 @@ public:
     /// this entry's keys, unordered; the caller re-aligns by primary key.
     /// `keys` must be non-empty (callers short-circuit the empty case).
     Task<PgResult> submitEntityReadMany(const char* batch_sql, const char* single_sql,
-                                        std::vector<PgParams> keys) {
+                                        std::vector<PgParams> keys,
+                                        io::detail::StatementCost* cost = nullptr) {
         PgReadEntry entry;
         entry.batch_sql = batch_sql;
         entry.single_sql = single_sql;
         entry.is_entity = true;
         entry.batch_keys = std::move(keys);
+        entry.cost = cost;
 
         co_return co_await submitPgRead(std::move(entry));
     }
 
     /// Submit a list/custom query read (pipelined, not batched via ANY).
-    Task<PgResult> submitQueryRead(const char* sql, PgParams params) {
+    /// cost: the shape's cost, which some executions time (null: none).
+    Task<PgResult> submitQueryRead(const char* sql, PgParams params,
+                                   io::detail::StatementCost* cost = nullptr) {
         PgReadEntry entry;
         entry.batch_sql = nullptr;
         entry.single_sql = sql;
         entry.params = std::move(params);
         entry.is_entity = false;
+        entry.cost = cost;
 
         co_return co_await submitPgRead(std::move(entry));
     }
@@ -278,6 +292,8 @@ private:
         const char* single_sql = nullptr;  // Single-row / list SQL
         PgParams params;
         bool is_entity = false;
+        // The shape's cost, whose timed form some executions send (null: none).
+        io::detail::StatementCost* cost = nullptr;
 
         // Set by submitPgRead when the entry is added to a batch
         std::coroutine_handle<> continuation{};
@@ -886,6 +902,8 @@ private:
                 std::vector<PgReadEntry*> waiters;  // Entries waiting for this segment's result
                 bool is_any = false;   // True if this is an ANY-batch segment
                 int n_keys = 0;        // Distinct keys folded into an ANY segment
+                const char* plain_sql = nullptr;  // `sql` untimed, for the estimator
+                io::detail::StatementCost* timed = nullptr;  // sent timed: its shape
             };
             std::vector<Segment> segments;
 
@@ -902,6 +920,8 @@ private:
                     seg.params = std::move(e->params);
                     seg.waiters.push_back(e);
                     seg.is_any = false;
+                    seg.plain_sql = seg.sql;
+                    seg.timed = timeIfAsked(e->cost, seg.sql, false);
                     segments.push_back(std::move(seg));
                 }
             }
@@ -950,6 +970,12 @@ private:
                     seg.params = PgParams::buildArrayLiteral(unique_keys);
                     seg.is_any = true;
                 }
+                // The group reads one table: any of its entries names the
+                // shape (a repository without an L1 names none).
+                io::detail::StatementCost* cost = nullptr;
+                for (auto* e : group) if ((cost = e->cost)) break;
+                seg.plain_sql = seg.sql;
+                seg.timed = timeIfAsked(cost, seg.sql, seg.is_any);
                 segments.push_back(std::move(seg));
             }
 
@@ -975,6 +1001,7 @@ private:
                 auto& seg = segments[i];
                 auto& pr = results[i];
                 if (wroteRows(pr.result)) ++pg_writes_done_;
+                if (seg.timed) seg.timed->take(pr.result, std::max(seg.n_keys, 1));
 
                 if (!seg.is_any) {
                     // Non-ANY segment: typically one waiter, plus its followers.
@@ -1003,7 +1030,7 @@ private:
                     // many keys into one waiter, so waiters.size() would undercount.
                     if (seg.n_keys > 0) {
                         estimator_.updateSqlTimingPerKey(
-                            seg.sql, seg.n_keys,
+                            seg.plain_sql, seg.n_keys,
                             static_cast<double>(pr.processing_time_us) * 1000.0);
                     }
                 }
@@ -1188,35 +1215,37 @@ private:
         auto start = Clock::now();
         const char* timed_sql = entry.single_sql;
         int n_keys = 1;
+        io::detail::StatementCost* timed = nullptr;
 
         try {
             // Inner scope: connection returned to the pool here, before the
             // estimator runs — preserves the pool turnover timing.
             auto guard = co_await pg_pool_->acquire();
-            if (!entry.batch_keys.empty()) {
+            if (!entry.batch_keys.empty() && entry.batch_keys.size() > 1) {
                 // Multi-key entry sent direct (Nagle leader or estimator
                 // bootstrap): one ANY query carrying all its keys — exactly the
-                // shape findManyRaw issued before fusion. A lone key skips the
-                // array and uses single_sql. `arr` is a local that outlives the
-                // co_await below.
-                if (entry.batch_keys.size() == 1) {
-                    result = co_await guard.conn().queryParams(
-                        entry.single_sql, entry.batch_keys[0]);
-                } else {
-                    timed_sql = entry.batch_sql;
-                    n_keys = static_cast<int>(entry.batch_keys.size());
-                    auto arr = PgParams::buildArrayLiteral(entry.batch_keys);
-                    result = co_await guard.conn().queryParams(entry.batch_sql, arr);
-                }
+                // shape findManyRaw issued before fusion. `arr` is a local that
+                // outlives the co_await below.
+                timed_sql = entry.batch_sql;
+                n_keys = static_cast<int>(entry.batch_keys.size());
+                const char* sql = entry.batch_sql;
+                timed = timeIfAsked(entry.cost, sql, true);
+                auto arr = PgParams::buildArrayLiteral(entry.batch_keys);
+                result = co_await guard.conn().queryParams(sql, arr);
             } else {
+                // A lone key of a multi-key entry skips the array and uses
+                // single_sql.
+                const char* sql = entry.single_sql;
+                timed = timeIfAsked(entry.cost, sql, false);
                 result = co_await guard.conn().queryParams(
-                    entry.single_sql, entry.params);
+                    sql, entry.batch_keys.empty() ? entry.params : entry.batch_keys[0]);
             }
         } catch (...) {
             ++pg_writes_done_;  // the statement may have written
             throw;
         }
         if (wroteRows(result)) ++pg_writes_done_;
+        if (timed) timed->take(result, n_keys);
 
         auto elapsed_ns = static_cast<double>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1265,6 +1294,18 @@ private:
     // =========================================================================
     // Helpers
     // =========================================================================
+
+    /// The shape `cost` when the statement about to be sent is to be timed,
+    /// `sql` then switched to its timed form (the `= ANY` one for `batch`);
+    /// null, `sql` unchanged, otherwise.
+    static io::detail::StatementCost* timeIfAsked(io::detail::StatementCost* cost,
+                                                  const char*& sql, bool batch) {
+        if (!cost) return nullptr;
+        const char* timed = batch ? cost->timedBatch() : cost->timedSingle();
+        if (!timed || !cost->timesNext()) return nullptr;
+        sql = timed;
+        return cost;
+    }
 
     /// Called from a handler on the write path: an uncertain failure gets the
     /// settle ticket of the connection that sent the write, and the ticket is
