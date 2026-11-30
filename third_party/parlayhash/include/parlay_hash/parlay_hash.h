@@ -8,13 +8,20 @@
 //     follows a forwarded bucket into the next version, not before (upstream
 //     writes the forwarded marker it copied into the next version's bucket:
 //     that bucket's entries are lost, and its next copy reads the marker as
-//     a list).
+//     a list);
+//   - a table can hand its growth to another thread (see defer_growth): an
+//     insertion that finds its bucket overfull then marks the version as
+//     wanting a larger one and goes on, and that thread makes the larger
+//     version and copies the blocks no write copies first;
+//   - a larger version's buckets are left as malloc gives them, and its
+//     block statuses set with relaxed stores (see table_version).
 
 #ifndef PARLAY_HASH_H_
 #define PARLAY_HASH_H_
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -354,6 +361,9 @@ struct parlay_hash {
     size_t size; // number of buckets
     long block_size; // size of each block used for copying
     int overflow_size; // size of bucket to trigger next expansion
+    // relais addition: set as an insertion finds a bucket overfull while the
+    // table's growth is deferred (see defer_growth); in what was padding.
+    std::atomic<bool> wants_next{false};
     bucket* buckets; // sequence of buckets
     //sequence<bucket> buckets; // sequence of buckets
     std::atomic<status>* block_status; // status of each block while copying
@@ -401,6 +411,15 @@ struct parlay_hash {
     }
 
     // expanded table version copied from smaller version t
+    //
+    // relais change: the buckets are left as malloc gives them. No thread
+    // reads one before a copy initializes it (copy_bucket), and the version
+    // is current only once every bucket was copied into. Upstream zeroed
+    // them, a write of the whole array as the version is made: 256 MB at 4M
+    // buckets, which some allocators do as they hand the block out. The
+    // block statuses are set with relaxed stores: the store that links the
+    // version publishes them, and a sequentially consistent store each took
+    // milliseconds at 4M buckets.
     table_version(table_version* t)
       : next(nullptr),
 	finished_block_count(0),
@@ -411,11 +430,20 @@ struct parlay_hash {
 	ledger_(t->ledger_)
     {
       buckets = (bucket*) malloc(sizeof(bucket)*size);
-      std::memset(buckets, 0, sizeof(bucket)*size);
+      // The first bucket written all the same: GCC takes the block's address,
+      // passed to the ledger, for a read of its bytes, and warns
+      // (-Wmaybe-uninitialized) where it inlines this.
+      initialize(buckets[0]);
       block_status = (std::atomic<status>*) malloc(sizeof(std::atomic<status>) * size/min_block_size);
       charge(size/min_block_size);
-      for (long i = 0; i < size/min_block_size; i++)
-        block_status[i] = Empty;
+      for (long i = 0; i < (long) size/min_block_size; i++)
+        block_status[i].store(Empty, std::memory_order_relaxed);
+    }
+
+    // relais addition: the bytes the arrays of a version of n buckets take,
+    // as requested from the allocator.
+    static size_t array_bytes(size_t n) {
+      return sizeof(bucket) * n + sizeof(std::atomic<status>) * (n / min_block_size);
     }
 
     ~table_version() {
@@ -440,7 +468,17 @@ struct parlay_hash {
 
   // Called when table should be expanded (i.e. when some bucket is too large).
   // Allocates a new table version and links the old one to it.
+  //
+  // relais change: when the growth is deferred (see defer_growth), marks ht
+  // as wanting a larger version instead, and calls the deferred growth's
+  // wanted() for the first insertion that does so.
   void expand_table(table_version* ht) {
+    if (deferred_ != nullptr) {
+      if (ht->next.load() == nullptr && !ht->wants_next.load(std::memory_order_relaxed) &&
+          !ht->wants_next.exchange(true))
+        deferred_->wanted();
+      return;
+    }
     table_version* htt = current_table_version.load();
     if (htt->next == nullptr) {
       long n = ht->size;
@@ -504,9 +542,7 @@ struct parlay_hash {
     if (next != nullptr) {
       long num_blocks = t->size/t->block_size;
       long block_num = hashid & (num_blocks -1);
-      long start = block_num * t->block_size;
       status st = t->block_status[block_num];
-      status old = Empty;
       if (st == Done) return;
 
       // if data is uninitialized, need to initialize
@@ -521,38 +557,128 @@ struct parlay_hash {
       // 	    for (volatile int i=0; i < 100; ) i = i + 1;
       // 	}
       // }
-	
-      // This is effectively a try lock on the block_num.
-      // It blocks other updates on the buckets associated with the block.
-      else if (st == Empty &&
-	       t->block_status[block_num].compare_exchange_strong(old, Working)) {
 
-	// initialize block_status for next grow round
-	for (int i = 0; i < grow_factor; i++)
-	  next->block_status[grow_factor*block_num + i] = Empty;
-	
-	// copy block_size buckets
-	for (int i = start; i < start + t->block_size; i++) {
-	  copy_bucket(t, next, i);
-	}
-	t->block_status[block_num] = Done;
-	
-	// If all blocks have been copied then can set current table
-	// to next.  Note: this atomic fetch-and-add can be a
-	// bottleneck and is the reason the block sizes are reasonably
-	// large (e.g. 256).  A smarter combining tree could be used
-	// if smaller block sizes are needed.
-	if (++next->finished_block_count == num_blocks) {
-	  //std::cout << "expand done" << std::endl;
-	  current_table_version = next;
-	}
-      } else {
+      if (!try_copy_block(t, next, block_num, st)) {
 	// If another thread is working on the block, wait until Done
 	while (t->block_status[block_num] == Working) {
 	  for (volatile int i=0; i < 100; ) i = i + 1;
 	}
       }
     }
+  }
+
+  // Copies block block_num of t to next, if its status st is Empty and this
+  // thread takes it first; returns whether it did. Called within an epoch.
+  //
+  // relais change: taken out of copy_if_needed, for the thread a deferred
+  // growth copies on (see grow_step).
+  bool try_copy_block(table_version* t, table_version* next, long block_num, status st) {
+    status old = Empty;
+    // This is effectively a try lock on the block_num.
+    // It blocks other updates on the buckets associated with the block.
+    if (st != Empty || !t->block_status[block_num].compare_exchange_strong(old, Working))
+      return false;
+    long num_blocks = t->size/t->block_size;
+    long start = block_num * t->block_size;
+
+    // initialize block_status for next grow round
+    for (int i = 0; i < grow_factor; i++)
+      next->block_status[grow_factor*block_num + i] = Empty;
+
+    // copy block_size buckets
+    for (long i = start; i < start + t->block_size; i++) {
+      copy_bucket(t, next, i);
+    }
+    t->block_status[block_num] = Done;
+
+    // If all blocks have been copied then can set current table
+    // to next.  Note: this atomic fetch-and-add can be a
+    // bottleneck and is the reason the block sizes are reasonably
+    // large (e.g. 256).  A smarter combining tree could be used
+    // if smaller block sizes are needed.
+    if (++next->finished_block_count == num_blocks) {
+      //std::cout << "expand done" << std::endl;
+      current_table_version = next;
+    }
+    return true;
+  }
+
+  // *********************************************
+  // Deferred growth (relais addition)
+  // *********************************************
+
+  // What a deferred growth keeps between two steps (see grow_step). One
+  // thread steps at a time (busy). On a line of its own: allocated beside
+  // the table, whose current version every operation reads, and written by
+  // the steps.
+  struct alignas(64) deferred_growth {
+    void (*wanted)();                   // called once per version that wants a larger one
+    std::atomic<bool> busy{false};      // a step runs
+    long cursor = 0;                    // the next block of the current version to copy
+  };
+
+  // Hands the table's growth to another thread, before the table is shared.
+  // From then on, an insertion that finds its bucket overfull does not make
+  // the larger version (see expand_table): it marks the current version as
+  // wanting one, and the first to do so calls wanted(), which wakes the
+  // thread that makes it (grow_step). The writes still copy the blocks they
+  // touch first (copy_if_needed).
+  void defer_growth(void (*wanted)()) {
+    deferred_ = new deferred_growth{wanted};
+  }
+
+  // The bytes the arrays of the version the current one wants would take: 0
+  // if it wants none, or has it already.
+  size_t wanted_growth_bytes() {
+    table_version* t = current_table_version.load();
+    if (t->next.load() != nullptr || !t->wants_next.load(std::memory_order_relaxed)) return 0;
+    return table_version::array_bytes(t->size * grow_factor);
+  }
+
+  // The bytes the arrays of the current version take.
+  size_t current_table_bytes() {
+    return table_version::array_bytes(current_table_version.load()->size);
+  }
+
+  // One step of a deferred growth, until `until`: makes and links the
+  // version the current one wants, if it wants one and may_create; then
+  // copies the blocks of the current version no write has copied yet, one
+  // per epoch, in order. Returns whether work is left: blocks to copy, or
+  // still copied by writes. A step that finds another one running returns at
+  // once, work left.
+  bool grow_step(bool may_create, std::chrono::steady_clock::time_point until) {
+    deferred_growth& g = *deferred_;
+    {
+      // Nothing to do, nothing written: the maintenance thread steps every
+      // table at each of its turns.
+      table_version* t = current_table_version.load();
+      if (t->next.load() == nullptr &&
+          !(may_create && t->wants_next.load(std::memory_order_relaxed)))
+        return false;
+    }
+    if (g.busy.exchange(true, std::memory_order_acquire)) return true;
+    struct done_t {
+      std::atomic<bool>& busy;
+      ~done_t() { busy.store(false, std::memory_order_release); }
+    } done{g.busy};
+    table_version* t = current_table_version.load();
+    if (t->next.load() == nullptr) {
+      if (!may_create || !t->wants_next.load(std::memory_order_relaxed)) return false;
+      g.cursor = 0;
+      t->next = new table_version(t);
+    }
+    table_version* next = t->next.load();
+    const long num_blocks = t->size/t->block_size;
+    while (g.cursor < num_blocks) {
+      const long b = g.cursor++;
+      const status st = t->block_status[b];
+      if (st == Empty)
+        epoch::with_epoch([&] { return try_copy_block(t, next, b, st); });
+      if (g.cursor < num_blocks && std::chrono::steady_clock::now() >= until) return true;
+    }
+    // Every block taken: the growth ends as the writes copying the last
+    // ones finish them.
+    return current_table_version.load() == t;
   }
     
   // *********************************************
@@ -612,6 +738,10 @@ struct parlay_hash {
   }
 
   Entries* entries_;
+
+  // relais addition: set by defer_growth, null while the insertions make the
+  // larger versions themselves. Last, after the members the operations read.
+  deferred_growth* deferred_ = nullptr;
   
   // Creates initial table version for the given size.  The
   // clear_at_end allows to free up the epoch-based collector's
@@ -634,6 +764,7 @@ struct parlay_hash {
 
   ~parlay_hash() {
     clear(false);
+    delete deferred_;
     if (clear_memory_and_scheduler_at_end) {
       delete sched_ref;
       delete link_pool;

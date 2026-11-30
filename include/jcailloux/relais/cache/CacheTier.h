@@ -639,11 +639,14 @@ public:
     // Lifecycle
     // =========================================================================
 
-    /// Register with GDSFPolicy for global sweep coordination.
-    /// sweep_fn and size_fn are the caller's callbacks.
+    /// Register with GDSFPolicy for global sweep coordination, and hand the
+    /// table's growth to its maintenance thread (see
+    /// ChunkMap::growOnMaintenanceThread). sweep_fn and size_fn are the
+    /// caller's callbacks.
     void enroll(RepoRegistryEntry desc) {
         if constexpr (kHasCleanup) {
             GDSFPolicy::instance().enroll(std::move(desc));
+            map_.growOnMaintenanceThread();
         }
         if constexpr (kHasGDSF) {
             long nc = GDSFPolicy::instance().chunkCount();

@@ -412,19 +412,67 @@ struct TestInternals {
     /// Grows the table of `map` by one version, from inside a scan if need
     /// be: stores copies of `value` under the keys filler(0), filler(1), ...
     /// (a key already present is left alone) until the copy to the larger
-    /// version completes, then removes them. Returns the buckets after, or -1
-    /// if the table did not grow.
+    /// version completes, then removes them. A table whose growth is deferred
+    /// (a tier's, see ChunkMap::growOnMaintenanceThread) is grown here, on
+    /// the calling thread, once it wants the larger version: the maintenance
+    /// thread may be excluded meanwhile. Returns the buckets after, or -1 if
+    /// the table did not grow.
     template<typename Map, typename Filler, typename V>
     static long growTable(Map& map, Filler&& filler, const V& value) {
         auto* before = map.map_.current_version();
+        const bool deferred = map.map_.m.deferred_ != nullptr;
         std::vector<std::decay_t<decltype(filler(0L))>> placed;
         for (long i = 0; map.map_.current_version() == before && i < 10'000'000; ++i) {
+            if (deferred && (wantedGrowthBytes(map) > 0 || growing(map))) {
+                while (growStep(map, true, std::chrono::steady_clock::time_point::max())) {}
+                break;
+            }
             auto key = filler(i);
             if (map.insert(key, value)) placed.push_back(std::move(key));
         }
         for (const auto& key : placed) map.remove(key);
         auto* after = map.map_.current_version();
         return after == before ? -1 : Map::MapType::num_buckets(after);
+    }
+
+    /// Hands the growth of `map`'s table to `wanted`, as a tier's map hands
+    /// it to the maintenance thread (parlay_hash::defer_growth), with no
+    /// thread to make it: the test takes its steps (growStep).
+    template<typename Map>
+    static void deferGrowth(Map& map, void (*wanted)()) { map.map_.defer_growth(wanted); }
+
+    /// One step of the deferred growth of `map`'s table
+    /// (parlay_hash::grow_step); returns whether work is left.
+    template<typename Map>
+    static bool growStep(Map& map, bool may_create, std::chrono::steady_clock::time_point until) {
+        return map.map_.grow_step(may_create, until);
+    }
+
+    /// The bytes the arrays of the larger version `map`'s table wants would
+    /// take: 0 if it wants none, or has it.
+    template<typename Map>
+    static size_t wantedGrowthBytes(Map& map) { return map.map_.wanted_growth_bytes(); }
+
+    /// The buckets of a block of the current version of `map`'s table: what
+    /// a write copies to the larger version, or a step of a deferred growth.
+    template<typename Map>
+    static long blockSize(Map& map) { return map.map_.current_version()->block_size; }
+
+    /// The bytes the arrays of a version of n buckets of `Map`'s table take.
+    template<typename Map>
+    static size_t tableArrayBytes(size_t n) {
+        return Map::MapType::map::table_version::array_bytes(n);
+    }
+
+    /// The bytes the current versions of the tables enrolled with the
+    /// maintenance thread take, as it compares them with the budget's share
+    /// (GDSFPolicy::growLocked).
+    static size_t tablesBytes() {
+        auto& policy = jcailloux::relais::cache::GDSFPolicy::instance();
+        std::lock_guard lock(policy.tables_mu_);
+        size_t sum = 0;
+        for (const auto& t : policy.tables_) sum += t.bytes(t.table);
+        return sum;
     }
 
     /// True while the table of `map` grows: the larger version exists, and

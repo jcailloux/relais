@@ -28,6 +28,9 @@
  * 19b. Budget                  — bounds the bytes the L1 caches, not the process;
  *                                 held under a load of writes alone too; what a
  *                                 sweep evicts leaves the count before it is freed
+ * 19g. Tables' growth          — made by the maintenance thread, also within a
+ *                                 sweep, and copied by it; the tables kept within
+ *                                 their share of the budget
  * 19c. sweepAll() and purge()  — a forced pass, excluded from a concurrent sweep
  *  20. Entry bytes             — the room an entry takes, stored or recomputed;
  *                                 the room a block takes, read from the allocator
@@ -1777,6 +1780,199 @@ TEST_CASE("GDSF - the ghosts the maintenance thread drops leave the transit as i
     resetAllTestRepos();
 }
 
+
+// #############################################################################
+//
+//  19g. GDSF - the maintenance thread grows the tables
+//
+// #############################################################################
+//
+// An insertion into a tier's table that finds its bucket overfull asks for the
+// larger version and goes on: the maintenance thread makes it, links it, and
+// copies the blocks no write copies first, between two decisions and between
+// the morsels of a sweep, as long as the tables keep within their share of the
+// budget. The table grown is a tier's that sweeps for its TTL alone, its keys
+// 32-bit: no budget counts its bytes, nor its overflow links (parlay's link
+// pool is one per key type, counted once a GDSF map of that type is built).
+// A table never shrinks: the tests that compare the bytes the L1 caches with a
+// small budget find them as they were. Keys go in by map writes: no tick, no
+// sweep.
+
+namespace {
+
+using GrowthTier = jcailloux::relais::cache::detail::CacheTier<
+    uint32_t, int, jcailloux::relais::cache::detail::CacheMetadata<false, true>>;
+
+GrowthTier* g_growth_tier = nullptr;
+
+/// The tier whose table the growth tests grow, enrolled with the maintenance
+/// thread on first use, never freed, as a repository's. At exit, it stops the
+/// maintenance thread before its key type's link pool goes, built after the
+/// repositories' and destroyed before them.
+struct GrowthTierHolder {
+    GrowthTierHolder() {
+        g_growth_tier = new GrowthTier();
+        g_growth_tier->enroll({
+            .sweep_fn = +[](long) -> size_t { return 0; },
+            .size_fn = +[]() -> size_t { return 0; },
+            .name = "test:growth",
+            .release_fn = +[](size_t n) { return g_growth_tier->map().releaseRetired(n); },
+        });
+    }
+    ~GrowthTierHolder() { GDSFPolicy::instance().stopMaintenance(); }
+};
+
+GrowthTier& growthTier() {
+    static GrowthTierHolder holder;
+    return *g_growth_tier;
+}
+
+/// Upserts keys from `next` on into `map` until its table wants the larger
+/// version; returns the first key not upserted.
+template<typename Map>
+uint32_t keysUntilWanted(Map& map, uint32_t next) {
+    for (; TestInternals::wantedGrowthBytes(map) == 0 && next < 10'000'000; ++next)
+        map.upsert(next, 0);
+    REQUIRE(TestInternals::wantedGrowthBytes(map) > 0);
+    return next;
+}
+
+/// Waits, 10 s at most, until `map`'s table neither wants a larger version nor
+/// grows: the tests run in any order, and one that failed may leave a larger
+/// version wanted, which the maintenance thread makes as the budget comes
+/// back. Returns its buckets then.
+template<typename Map>
+long settledBuckets(Map& map) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while ((TestInternals::wantedGrowthBytes(map) > 0 || TestInternals::growing(map))
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    return map.num_buckets();
+}
+
+/// Waits, 10 s at most, until `map`'s table has more buckets than `before`.
+template<typename Map>
+void awaitGrowth(Map& map, long before) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (map.num_buckets() == before && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+}
+
+/// A sweep that, armed, stays in its pass on the maintenance thread, looking
+/// between its morsels until the watched table has grown, 5 s at most.
+struct GrowthWithinSweepProbe {
+    static inline std::atomic<bool> armed{false};
+    static inline std::atomic<bool> sweeping{false};
+    static inline std::atomic<bool> grown{false};
+    static inline std::atomic<long> watched_buckets{0};
+
+    static size_t sweep(long) {
+        if (!armed.exchange(false)) return 0;
+        sweeping.store(true);
+        auto& map = growthTier().map();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (std::chrono::steady_clock::now() < deadline) {
+            GDSFPolicy::betweenMorsels();
+            if (map.num_buckets() != watched_buckets.load()) {
+                grown.store(true);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        sweeping.store(false);
+        return 0;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("GDSF - the maintenance thread makes the larger version a table asks for, and copies it",
+          "[gdsf][growth]")
+{
+    resetAllTestRepos();
+    auto& map = growthTier().map();
+    const long before = settledBuckets(map);
+    uint32_t end = 1;
+    {
+        // Excluded meanwhile: the maintenance thread neither grows nor sweeps.
+        TestInternals::HoldSweepExclusion hold;
+        end = keysUntilWanted(map, end);
+        // The insertions made no version: their keys go on in the overflow lists.
+        for (const uint32_t last = end + 1000; end < last; ++end) map.upsert(end, 0);
+        CHECK(map.num_buckets() == before);
+        CHECK_FALSE(TestInternals::growing(map));
+    }
+    // No write from here on: the maintenance thread makes the version, and
+    // copies every block.
+    awaitGrowth(map, before);
+    CHECK(map.num_buckets() == 4 * before);
+    CHECK_FALSE(TestInternals::growing(map));
+    long missing = 0;
+    for (uint32_t k = 1; k < end; ++k)
+        if (!map.find(k)) ++missing;
+    CHECK(missing == 0);
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - a table grows within a sweep, between its morsels", "[gdsf][growth]")
+{
+    resetAllTestRepos();
+    auto& policy = GDSFPolicy::instance();
+    auto& map = growthTier().map();
+    const long before = settledBuckets(map);
+    GrowthWithinSweepProbe::watched_buckets.store(before);
+    GrowthWithinSweepProbe::grown.store(false);
+    GrowthWithinSweepProbe::armed.store(true);
+    policy.requestPass(&GrowthWithinSweepProbe::sweep);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!GrowthWithinSweepProbe::sweeping.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    REQUIRE(GrowthWithinSweepProbe::sweeping.load());
+
+    // The maintenance thread is within the pass: only its looks between two
+    // morsels grow the table.
+    (void)keysUntilWanted(map, 1);
+    policy.awaitSweeps();
+    CHECK(GrowthWithinSweepProbe::grown.load());
+    CHECK(map.num_buckets() == 4 * before);
+    resetAllTestRepos();
+}
+
+TEST_CASE("GDSF - a table grows only while the tables keep within their share of the budget",
+          "[gdsf][growth][budget]")
+{
+    resetAllTestRepos();
+    auto& policy = GDSFPolicy::instance();
+    struct RestoreBudget {
+        ~RestoreBudget() { GDSFPolicy::instance().configure({.max_memory = kTestMaxMemory}); }
+    } restore;
+    auto& map = growthTier().map();
+    using Map = std::remove_reference_t<decltype(map)>;
+    const long before = settledBuckets(map);
+    const size_t own = TestInternals::tableArrayBytes<Map>(static_cast<size_t>(before));
+    const size_t wanted = TestInternals::tableArrayBytes<Map>(4 * static_cast<size_t>(before));
+    const size_t others = TestInternals::tablesBytes() - own;
+
+    // A budget whose share misses the larger version by a byte.
+    policy.configure({.max_memory = GDSFPolicy::kTablesBudgetDivisor * (others + wanted - 1)});
+    {
+        TestInternals::HoldSweepExclusion hold;
+        (void)keysUntilWanted(map, 1);
+        REQUIRE(TestInternals::wantedGrowthBytes(map) == wanted);
+    }
+    // Looked at again at each turn, and left wanting.
+    (void)TestInternals::awaitDecision();
+    (void)TestInternals::awaitDecision();
+    CHECK(map.num_buckets() == before);
+    CHECK_FALSE(TestInternals::growing(map));
+    CHECK(TestInternals::wantedGrowthBytes(map) == wanted);
+
+    // A byte more: the share holds the larger version.
+    policy.configure({.max_memory = GDSFPolicy::kTablesBudgetDivisor * (others + wanted)});
+    awaitGrowth(map, before);
+    CHECK(map.num_buckets() == 4 * before);
+    resetAllTestRepos();
+}
 
 // #############################################################################
 //

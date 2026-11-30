@@ -22,7 +22,16 @@
  *   - a key rewritten in place while the table grows keeps the other keys of
  *     its bucket, through that growth and the next;
  *   - removals raced against inserts that grow the table keep the live count
- *     exact (run under the sanitizers of the build);
+ *     exact (run under the sanitizers of the build); a table whose growth is
+ *     not deferred grows on the insertions;
+ *   - a table whose growth is deferred: an insertion that finds its bucket
+ *     overfull makes no version, the first one per version asks for it, once,
+ *     and the keys go on in the overflow lists, all found; a step that may
+ *     not make the version leaves the table, one that may makes it, links it
+ *     and copies every block no write copied; past its deadline, a step goes
+ *     one block further; under writers, readers and scans, each key ends with
+ *     its last write and a scan sees only entries and ghosts (run under the
+ *     sanitizers of the build);
  *   - after full epoch updates, however many, a thread that retires frees
  *     again within a scan of the announcements and a step;
  *   - a step that a worker of the first group holds back issues no other
@@ -59,6 +68,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -510,6 +520,186 @@ TEST_CASE("ChunkMap - removals raced against growth read no freed block",
         if (map.find(k)) ++present;
     CHECK(map.size() == present);
     CHECK(map.num_buckets() > 4);
+}
+
+// =============================================================================
+// A table whose growth is deferred, as a tier hands it to the maintenance
+// thread: an insertion that finds its bucket overfull asks for the larger
+// version and goes on; another thread makes it, links it, and copies the blocks
+// no write copies first. Here the test takes the steps.
+// =============================================================================
+
+namespace {
+
+std::atomic<int> g_growth_asked{0};
+void askForGrowth() { g_growth_asked.fetch_add(1, std::memory_order_relaxed); }
+
+constexpr auto kNoDeadline = std::chrono::steady_clock::time_point::max();
+
+/// Upserts keys from `next` on until the table wants its larger version;
+/// returns the first key not upserted.
+int64_t upsertUntilWanted(Map& map, int64_t next) {
+    for (; TI::wantedGrowthBytes(map) == 0 && next < 10'000'000; ++next) map.upsert(next, 0);
+    REQUIRE(TI::wantedGrowthBytes(map) > 0);
+    return next;
+}
+
+/// Keys of [0, end) the map does not find.
+long missingBelow(Map& map, int64_t end) {
+    long n = 0;
+    for (int64_t k = 0; k < end; ++k)
+        if (!map.find(k)) ++n;
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("ChunkMap - a deferred growth: the insertion asks once, a step makes the version",
+          "[chunkmap][growth][deferred]") {
+    static Map map;
+    TI::deferGrowth(map, &askForGrowth);
+    const int asked = g_growth_asked.load();
+    const long before = map.num_buckets();
+
+    int64_t end = upsertUntilWanted(map, 0);
+    CHECK(g_growth_asked.load() == asked + 1);
+    CHECK(map.num_buckets() == before);  // the insertion made no version
+    CHECK_FALSE(TI::growing(map));
+    CHECK(TI::wantedGrowthBytes(map) == TI::tableArrayBytes<Map>(4 * static_cast<size_t>(before)));
+
+    // More keys into overfull buckets: they go on in the overflow lists, and
+    // none asks again.
+    for (const int64_t last = end + 20'000; end < last; ++end) map.upsert(end, 0);
+    CHECK(g_growth_asked.load() == asked + 1);
+    CHECK(map.num_buckets() == before);
+    CHECK(missingBelow(map, end) == 0);
+
+    // A step that may not make the version leaves the table as it is.
+    CHECK_FALSE(TI::growStep(map, false, kNoDeadline));
+    CHECK(map.num_buckets() == before);
+    CHECK(TI::wantedGrowthBytes(map) > 0);
+
+    // One that may makes it, links it, and copies every block, no write
+    // copying any.
+    CHECK_FALSE(TI::growStep(map, true, kNoDeadline));
+    CHECK(map.num_buckets() == 4 * before);
+    CHECK_FALSE(TI::growing(map));
+    CHECK(TI::wantedGrowthBytes(map) == 0);
+    CHECK(missingBelow(map, end) == 0);
+    CHECK(map.size() == end);
+
+    // The larger version asks for its own, once.
+    end = upsertUntilWanted(map, end);
+    CHECK(g_growth_asked.load() == asked + 2);
+}
+
+TEST_CASE("ChunkMap - a deferred growth past its deadline copies a block per step, beside the writes",
+          "[chunkmap][growth][deferred]") {
+    static Map map;
+    TI::deferGrowth(map, &askForGrowth);
+    const int64_t end = upsertUntilWanted(map, 0);
+    const long before = map.num_buckets();
+    const long blocks = before / TI::blockSize(map);
+    REQUIRE(blocks > 2);
+
+    // A deadline already passed: each step goes one block further.
+    const auto passed = std::chrono::steady_clock::now();
+    REQUIRE(TI::growStep(map, true, passed));  // made, linked, its first block copied
+    REQUIRE(TI::growing(map));
+    // Three writes meanwhile copy the blocks they touch, which the steps skip.
+    const std::array<int64_t, 3> written{0, end / 3, 2 * end / 3};
+    for (int64_t k : written) map.upsert(k, 1);
+    long steps = 1;
+    while (TI::growStep(map, true, passed) && steps < 10 * blocks) ++steps;
+    ++steps;
+    // One step per block, but for the last blocks the writes copied: the
+    // growth ends with the last block no write copied.
+    CHECK(steps <= blocks);
+    CHECK(steps >= blocks - static_cast<long>(written.size()));
+    CHECK_FALSE(TI::growing(map));
+    CHECK(map.num_buckets() == 4 * before);
+    long wrong = 0;
+    for (int64_t k = 0; k < end; ++k) {
+        auto r = map.find(k);
+        const bool rewritten = std::find(written.begin(), written.end(), k) != written.end();
+        if (!r.asReal() || valueOf(r.asReal()) != (rewritten ? 1 : 0)) ++wrong;
+    }
+    CHECK(wrong == 0);
+}
+
+// Writers insert, rewrite and remove keys while a thread steps the deferred
+// growth as the maintenance thread does, a reader looks up keys that stay, and
+// a scanner reads the whole table: each key ends with its last write, through
+// several growths, and the scanner sees nothing but entries and ghosts. Run
+// under the sanitizers of the build.
+TEST_CASE("ChunkMap - a deferred growth under writers, readers and scans keeps every key",
+          "[chunkmap][concurrency][growth][deferred]") {
+    static Map map(1);
+    TI::deferGrowth(map, &askForGrowth);
+    constexpr int kWriters = 3;
+    constexpr int64_t kPerWriter = 60'000;
+    constexpr int64_t kResidents = 1000;
+    for (int64_t r = 1; r <= kResidents; ++r) map.upsert(-r, 7);
+    const long buckets_before = map.num_buckets();
+
+    std::atomic<int> writing{kWriters};
+    std::atomic<long> residents_lost{0}, empty_seen{0}, steps{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kWriters; ++t) {
+        threads.emplace_back([t, &writing] {
+            const int64_t base = t * kPerWriter;
+            for (int64_t i = 0; i < kPerWriter; ++i) {
+                map.upsert(base + i, t);
+                if (i % 3 == 2) map.upsert(base + i - 1, t + 10);
+                if (i % 5 == 4) map.remove(base + i - 2);
+            }
+            writing.fetch_sub(1, std::memory_order_release);
+        });
+    }
+    threads.emplace_back([&writing, &steps] {
+        while (writing.load(std::memory_order_acquire) > 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{200};
+            if (TI::growStep(map, true, until)) steps.fetch_add(1, std::memory_order_relaxed);
+            else std::this_thread::yield();
+        }
+    });
+    threads.emplace_back([&writing, &residents_lost] {
+        while (writing.load(std::memory_order_acquire) > 0)
+            for (int64_t r = 1; r <= kResidents; ++r)
+                if (!map.find(-r)) residents_lost.fetch_add(1, std::memory_order_relaxed);
+    });
+    threads.emplace_back([&writing, &empty_seen] {
+        while (writing.load(std::memory_order_acquire) > 0)
+            map.for_each([&](const int64_t&, TaggedEntry te) {
+                if (te.empty()) empty_seen.fetch_add(1, std::memory_order_relaxed);
+            });
+    });
+    for (auto& th : threads) th.join();
+    while (TI::growStep(map, true, kNoDeadline)) {}
+
+    CHECK(residents_lost.load() == 0);
+    CHECK(empty_seen.load() == 0);
+    CHECK(steps.load() > 0);
+    CHECK(map.num_buckets() >= 256 * buckets_before);
+
+    // Key base + m: written at step m, rewritten at step m + 1 if
+    // (m + 1) % 3 == 2, removed at step m + 2 if (m + 2) % 5 == 4.
+    long wrong = 0, present = kResidents;
+    for (int t = 0; t < kWriters; ++t) {
+        for (int64_t m = 0; m < kPerWriter; ++m) {
+            const bool removed = m + 2 < kPerWriter && (m + 2) % 5 == 4;
+            const int value = (m + 1 < kPerWriter && (m + 1) % 3 == 2) ? t + 10 : t;
+            auto r = map.find(t * kPerWriter + m);
+            if (removed) {
+                if (r) ++wrong;
+            } else {
+                ++present;
+                if (!r.asReal() || valueOf(r.asReal()) != value) ++wrong;
+            }
+        }
+    }
+    CHECK(wrong == 0);
+    CHECK(map.size() == present);
 }
 
 namespace {

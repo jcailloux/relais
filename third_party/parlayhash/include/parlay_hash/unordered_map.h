@@ -219,6 +219,16 @@ namespace parlay {
             __builtin_prefetch(&t->buckets[i].v, 0, 3);
     }
 
+    // relais addition: the table's growth handed to another thread (see
+    // parlay_hash::defer_growth, wanted_growth_bytes, current_table_bytes,
+    // grow_step).
+    void defer_growth(void (*wanted)()) { m.defer_growth(wanted); }
+    size_t wanted_growth_bytes() { return m.wanted_growth_bytes(); }
+    size_t current_table_bytes() { return m.current_table_bytes(); }
+    bool grow_step(bool may_create, std::chrono::steady_clock::time_point until) {
+      return m.grow_step(may_create, until);
+    }
+
     // Number of buckets in current table version.
     long num_buckets() { return m.current_table()->size; }
 

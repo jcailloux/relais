@@ -276,6 +276,21 @@ struct RepoRegistryEntry {
     epoch::retired_left (*release_fn)(size_t n) = nullptr;
 };
 
+/// A table whose growth the maintenance thread makes (see
+/// GDSFPolicy::enrollTable): the larger versions it wants, and the blocks no
+/// write copies into them.
+struct TableRegistryEntry {
+    void* table;
+    // The bytes the arrays of its current version take.
+    size_t (*bytes)(void* table);
+    // The bytes the arrays of the larger version it wants would take; 0 if
+    // it wants none, or has it already.
+    size_t (*wanted)(void* table);
+    // One step of its growth until `until`, which makes the version it wants
+    // only if may_create; returns whether work is left.
+    bool (*grow)(void* table, bool may_create, std::chrono::steady_clock::time_point until);
+};
+
 /// What the first L1 built warns of when the build and the memory budget do
 /// not go together: GDSF eviction is what holds the L1 at its budget, and the
 /// budget is what GDSF evicts for. A budget without GDSF holds nothing; GDSF
@@ -486,7 +501,10 @@ private:
 // tickInsertion). It measures what the L1 caches, sweeps under the budget's
 // pressure or for the activity, and measures again after each sweep (see
 // decideLocked). One sweep at a time for the whole process: sweep_mu_
-// excludes the maintenance thread's sweeps and the forced passes.
+// excludes the maintenance thread's sweeps and the forced passes. It also
+// grows the tables of the tiers it sweeps (see growLocked): an insertion that
+// finds its bucket overfull asks for the larger version and goes on, and the
+// thread makes it and copies the blocks no write copies first.
 //
 // The budget is a cap on the bytes the L1 holds, its cache and what it let go
 // of, the values it served without storing them aside: a store takes room
@@ -548,6 +566,21 @@ public:
     /// this often (see betweenMorsels): the admissions do not wait for the
     /// end of a long sweep to see them.
     static constexpr std::chrono::milliseconds kRepublishInterval{1};
+
+    /// The maintenance thread grows the tables a step of at most this long at
+    /// a time (see growLocked): it decides between two, and a forced pass
+    /// waits no longer for the exclusion.
+    static constexpr std::chrono::milliseconds kGrowthSlice{1};
+
+    /// The current versions of the L1's tables take at most 1/8 of the
+    /// budget, together: a larger version that would take them past it is
+    /// not made, and the keys of an overfull bucket go on in its overflow
+    /// list, 32 bytes per key past the 3 a bucket holds, freed as the keys
+    /// go. A table grows at 3 to 7 keys per bucket, and never shrinks:
+    /// without the share, keys of 60 bytes under a budget of 16 MB would grow
+    /// a table to the whole budget, and leave the cache empty; after a burst
+    /// of keys, a table keeps the share at most. No share without a budget.
+    static constexpr size_t kTablesBudgetDivisor = 8;
 
     static GDSFPolicy& instance() {
         static auto* p = new GDSFPolicy();
@@ -750,6 +783,18 @@ public:
         if (!maintenance_.joinable() && !maintenance_stopped_) startMaintenance();
     }
 
+    /// Hands a table's growth to the maintenance thread (see growLocked).
+    /// Called as its tier enrolls, before the table is shared; the table
+    /// outlives the thread (never freed).
+    void enrollTable(detail::TableRegistryEntry entry) {
+        std::lock_guard lock(tables_mu_);
+        tables_.push_back(entry);
+    }
+
+    /// Called by an insertion that finds its bucket overfull, once per
+    /// version of an enrolled table: the maintenance thread grows it at once.
+    static void askForGrowth() { instance().wake(); }
+
     /// Stops the maintenance thread and waits for the sweep in progress.
     /// Called as the first enrolled tier is destroyed at exit: no sweep runs
     /// once a tier, a tracker or the epoch goes. Final: no sweep is served
@@ -816,8 +861,10 @@ public:
     /// released, and by its removals every so often (see
     /// ChunkMap::cleanup_chunk). On the maintenance thread, which scans only
     /// within a sweep or a pass: a slice of what its sweeps retired is freed
-    /// (see releaseOwnRetiredLocked), and the bytes the budget compares are
-    /// read again about every kRepublishInterval, however long the sweep.
+    /// (see releaseOwnRetiredLocked), the bytes the budget compares are read
+    /// again about every kRepublishInterval, however long the sweep, and the
+    /// tables' growth takes a step (see growLocked): a table that wants to
+    /// grow does not wait for the end of a sweep.
     /// Elsewhere (a pass on its caller's thread, the drain of what an
     /// uncertain write may have changed): nothing, but a thread-local load.
     static void betweenMorsels() {
@@ -1131,9 +1178,11 @@ private:
     /// (see decideLocked), each under the exclusion, which a forced pass
     /// waiting for it takes first; between two, the wait the decision asks
     /// for, which a pass asked for, configure(), a thread whose share of the
-    /// room is used up (see askForShare) or a stop request ends sooner. Each
-    /// turn first frees a slice of what its sweeps retired; the wait is
-    /// shorter while its lists hold some (see releaseAt).
+    /// room is used up (see askForShare), a table that wants to grow (see
+    /// askForGrowth) or a stop request ends sooner. Each turn first frees a
+    /// slice of what its sweeps retired; the wait is shorter while its lists
+    /// hold some (see releaseAt). Each turn ends with a step of the tables'
+    /// growth, and no wait while one is under way (see growLocked).
     void serveSweeps(const std::stop_token& stop) {
         runtime::detail::nameThisThread("relais-sweep");
         // Holds parlay's pool of thread ids until the thread ends.
@@ -1145,6 +1194,7 @@ private:
             auto now = std::chrono::steady_clock::now();
             const bool deciding = now >= decide_at;
             std::chrono::nanoseconds wait{};
+            bool growing = false;
             {
                 std::lock_guard exclusion(sweep_mu_);
                 releaseOwnRetiredLocked();
@@ -1154,6 +1204,7 @@ private:
                     // effects (see awaitSweeps).
                     activity_mark_seen_.store(activity_mark_, std::memory_order_release);
                 }
+                growing = growLocked();
             }
             if (deciding) {
                 decisions_.fetch_add(1, std::memory_order_release);
@@ -1162,6 +1213,7 @@ private:
                 now = std::chrono::steady_clock::now();
                 decide_at = now + wait;
             }
+            if (growing) continue;
             std::unique_lock lock(passes_mu_);
             // Lowered under the lock the wake-up takes: a thread that asks
             // for a share from now on wakes this wait (see askForShare).
@@ -1200,6 +1252,40 @@ private:
         own_left_ = left;
     }
 
+    /// One step of the tables' growth (see enrollTable), under sweep_mu_,
+    /// kGrowthSlice at most: for each table, the larger version it wants,
+    /// made if the current versions of all the tables, with it in place of
+    /// the table's own, stay within the budget's share (see
+    /// kTablesBudgetDivisor); then the blocks no write copies into it.
+    /// Returns whether work is left. A version left wanting by the share is
+    /// looked at again at each turn: made once it fits (a budget raised).
+    bool growLocked() {
+        std::lock_guard lock(tables_mu_);
+        if (tables_.empty()) return false;
+        const auto until = std::chrono::steady_clock::now() + kGrowthSlice;
+        const size_t cap = maxMemory() / kTablesBudgetDivisor;
+        size_t current = 0;
+        if (cap > 0) {
+            for (const auto& t : tables_) current += t.bytes(t.table);
+        }
+        bool more = false;
+        for (const auto& t : tables_) {
+            bool may_create = false;
+            if (const size_t wanted = t.wanted(t.table); wanted > 0) {
+                const size_t own = t.bytes(t.table);
+                may_create = cap == 0 || current - own + wanted <= cap;
+                if (may_create && cap > 0) current = current - own + wanted;
+            }
+            try {
+                more = t.grow(t.table, may_create, until) || more;
+            } catch (...) {
+                logSweepFailure("a table's growth");
+            }
+            if (std::chrono::steady_clock::now() >= until) return true;
+        }
+        return more;
+    }
+
     /// When the maintenance thread frees its lists again, at its next
     /// decision at the latest: at once while blocks are ready, after the next
     /// advance of the epoch while others wait for one.
@@ -1214,6 +1300,7 @@ private:
     /// sweep_mu_.
     void betweenMorselsLocked() {
         releaseOwnRetiredLocked();
+        (void)growLocked();
         if constexpr (enabled) {
             const auto now = std::chrono::steady_clock::now();
             if (now - published_at_ >= kRepublishInterval) {
@@ -1479,6 +1566,10 @@ private:
     // Repo registry (reader-writer lock: enroll=write, threshold/sweep=read)
     mutable std::shared_mutex registry_mutex_;
     std::vector<detail::RepoRegistryEntry> registry_;
+
+    // The tables whose growth the maintenance thread makes (see growLocked).
+    std::mutex tables_mu_;
+    std::vector<detail::TableRegistryEntry> tables_;
 
     // Histogram-based threshold
     detail::ScoreHistogram histogram_{};           // persistent, EMA-smoothed

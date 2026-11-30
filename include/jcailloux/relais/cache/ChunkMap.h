@@ -144,6 +144,8 @@ struct AutoHash<std::tuple<Ts...>> {
 // - Optional ghosts (HasGhost = true): a key's read count kept without its
 //   entry, in a block of its own (GhostBlock)
 // - With CountsBytes, the L1 ledger's accounting of every block it holds
+// - In a tier that sweeps, its table's growth made by the maintenance thread
+//   (growOnMaintenanceThread)
 //
 // ParlayHash stores pair<K, TaggedEntry> directly in bucket buffers when K is
 // trivially copyable, and in a node behind a pointer otherwise (EntryLayout).
@@ -527,6 +529,29 @@ public:
     long totalEntries() { return map_.size(); }
 
     long num_buckets() { return map_.num_buckets(); }
+
+    // =========================================================================
+    // Growth
+    // =========================================================================
+
+    /// Hands the table's growth to the maintenance thread (see
+    /// GDSFPolicy::growLocked): from then on, an insertion that finds its
+    /// bucket overfull asks for the larger version and goes on, its key in
+    /// the bucket's overflow list; the maintenance thread makes the version,
+    /// links it, and copies the blocks no write copies first. Called once, as
+    /// the tier enrolls, before the map is shared.
+    /// Without it, the insertion makes the version itself.
+    void growOnMaintenanceThread() {
+        GDSFPolicy::instance().enrollTable({
+            .table = &map_,
+            .bytes = +[](void* t) { return static_cast<MapType*>(t)->current_table_bytes(); },
+            .wanted = +[](void* t) { return static_cast<MapType*>(t)->wanted_growth_bytes(); },
+            .grow = +[](void* t, bool may_create, std::chrono::steady_clock::time_point until) {
+                return static_cast<MapType*>(t)->grow_step(may_create, until);
+            },
+        });
+        map_.defer_growth(&GDSFPolicy::askForGrowth);
+    }
 
     /// Compute which chunk a key would fall into (uses ParlayHash's bucket mapping).
     /// Best-effort: may be briefly inconsistent during ParlayHash resize.

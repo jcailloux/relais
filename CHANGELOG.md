@@ -103,13 +103,25 @@
   that miss or of writes. Above that level, a write
   keeps its row only if its score would keep it through the next sweep, as a
   value read from the database. The values served without being cached, until
-  they are freed, and the growth of the L1 table are not bounded by it.
+  they are freed, are not bounded by it; the L1's tables keep within an eighth
+  of it.
 - **L1 ghosts weigh more, and sweep faster** (GDSF builds). A ghost, the
   count of reads the L1 keeps of a key it does not hold for its admission,
   takes 8 more bytes under jemalloc and mimalloc, 32 more under glibc,
   counted in the memory budget: under a budget of a few tens of megabytes,
   where ghosts can outnumber entries, the cache holds a little less. A sweep
   through many ghosts runs up to twice as fast.
+- **An L1 table grows on relais's maintenance thread** (an L1 with GDSF or
+  `l1_ttl`). The insertion that finds its bucket full no longer allocates the
+  larger table: its key goes on in the bucket's overflow list, and the
+  maintenance thread allocates the table, then copies into it the buckets no
+  write copies first. At 4 million buckets, that allocation held the request
+  6 ms under glibc and jemalloc, 85 ms under mimalloc. A table's growth now
+  also ends when no write comes.
+- **The L1's tables keep within an eighth of the memory budget** (GDSF
+  builds). Past it, a table no longer grows: the keys of a full bucket go on
+  in its overflow list, freed as they leave. A table never shrinks: grown for
+  many small keys, it could take the whole budget and leave the cache empty.
 
 ### Deprecated
 
